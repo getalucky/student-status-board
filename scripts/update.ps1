@@ -319,6 +319,58 @@ function Wait-Health {
     return $false
 }
 
+# ---------------------------------------------------------------- 端口占用
+# 返回 { Id, Name } 或 $null。Get-NetTCPConnection 在精简系统/低权限下可能不可用，退回 netstat 解析。
+function Get-PortListenerInfo {
+    param([int]$Port)
+    try {
+        $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1
+        if ($conn) {
+            $targetPid = [int]$conn.OwningProcess
+            $name = ''
+            try { $name = (Get-Process -Id $targetPid -ErrorAction Stop).ProcessName } catch { }
+            return [pscustomobject]@{ Id = $targetPid; Name = $name }
+        }
+        return $null
+    } catch { }
+    try {
+        foreach ($row in (& netstat -ano -p tcp)) {
+            $text = $row.ToString()
+            if ($text -notmatch '\sLISTENING\s') { continue }
+            $parts = $text.Trim() -split '\s+'
+            if ($parts.Count -lt 5) { continue }
+            if ($parts[1] -notmatch ":$Port$") { continue }
+            $targetPid = 0
+            if (-not [int]::TryParse($parts[$parts.Count - 1], [ref]$targetPid)) { continue }
+            if ($targetPid -le 0) { continue }
+            $name = ''
+            try { $name = (Get-Process -Id $targetPid -ErrorAction Stop).ProcessName } catch { }
+            return [pscustomobject]@{ Id = $targetPid; Name = $name }
+        }
+    } catch { }
+    return $null
+}
+
+# 没有 NSSM 服务时：用启动器把服务拉起来（沿用 0.0.0.0 + COOKIE_SECURE=auto，写 logs\server.pid）
+function Start-LocalServer {
+    param([string]$NodeExe, [string]$Root)
+    $logDir = Join-Path $Root 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $launcher = Join-Path $Root 'scripts\launch.mjs'
+    $prevOpen = $env:LAUNCH_NO_OPEN
+    $prevPause = $env:SSB_NO_PAUSE
+    $env:LAUNCH_NO_OPEN = '1'
+    $env:SSB_NO_PAUSE = '1'
+    try {
+        Start-Process -FilePath $NodeExe -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $Root -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $logDir 'update-launch.out.log') `
+            -RedirectStandardError (Join-Path $logDir 'update-launch.err.log') | Out-Null
+    } finally {
+        $env:LAUNCH_NO_OPEN = $prevOpen
+        $env:SSB_NO_PAUSE = $prevPause
+    }
+}
+
 # ---------------------------------------------------------------- 自测
 function Invoke-SelfTest {
     $cases = @(
@@ -429,6 +481,7 @@ $backupDir = $null
 $extractDir = $null
 $startedProcess = $null
 $serviceExisted = $false
+$localStopped = $false
 $githubFailed = $false
 $preserved = @{}
 $items = @('server', 'shared', 'scripts', 'tools', 'deploy', 'web\dist', 'node_modules', 'package.json', 'package-lock.json', 'version.json', 'README.md', '学生状态管理系统.cmd', '一键部署.cmd')
@@ -632,7 +685,40 @@ try {
             }
             Write-Log '服务已停止' 'OK'
         } else {
-            Write-Log "服务 $ServiceName 未注册：按无服务模式继续（只替换文件，不自动启动）。" 'WARN'
+            # 没有注册 Windows 服务：可能是「学生状态管理系统.cmd」直接起的 node 进程。
+            # 它跑着会锁住 node_modules 里的 .node 文件，robocopy 覆盖会失败并触发回滚，
+            # 所以先停掉，替换完再照原样拉起来。
+            $listener = Get-PortListenerInfo -Port $Port
+            if ($null -ne $listener) {
+                $isOurs = ($listener.Name -eq 'node')
+                if (-not $isOurs) {
+                    try {
+                        $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.Id)" -ErrorAction Stop).CommandLine
+                        $isOurs = [bool]($cmdLine -match 'server[\\/]index\.js')
+                    } catch { }
+                }
+                if (-not $isOurs) {
+                    throw ("端口 {0} 被进程 {1}（{2}）占用，无法确认是不是本程序；请先把它停掉再更新。" -f $Port, $listener.Id, $listener.Name)
+                }
+                Write-Log ("端口 {0} 上是 node 进程 {1}（不是 NSSM 服务），先停掉再替换文件" -f $Port, $listener.Id)
+                try {
+                    Stop-Process -Id $listener.Id -Force -ErrorAction Stop
+                } catch {
+                    & taskkill /PID $listener.Id /F | Out-Null
+                }
+                $deadline = (Get-Date).AddSeconds(10)
+                while ((Get-Date) -lt $deadline) {
+                    if ($null -eq (Get-PortListenerInfo -Port $Port)) { break }
+                    Start-Sleep -Milliseconds 300
+                }
+                if ($null -ne (Get-PortListenerInfo -Port $Port)) {
+                    throw ("进程 {0} 停不掉，端口 {1} 仍被占用。" -f $listener.Id, $Port)
+                }
+                $localStopped = $true
+                Write-Log '本地服务进程已停止' 'OK'
+            } else {
+                Write-Log "服务 $ServiceName 未注册、端口 $Port 也没有进程在听：按无服务模式继续（只替换文件）。" 'WARN'
+            }
         }
     } else {
         Write-Log 'NoService：不操作 Windows 服务，用直接进程探活' 'WARN'
@@ -746,8 +832,12 @@ try {
             $env:PORT = $oldPort; $env:HOST = $oldHost; $env:NODE_ENV = $oldEnv; $env:COOKIE_SECURE = $oldSecure
         }
         $healthOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $startedProcess
+    } elseif ($localStopped) {
+        Write-Log '用启动器把服务重新拉起来（沿用原来的监听地址和 Cookie 策略）'
+        Start-LocalServer -NodeExe $nodeExe -Root $script:Root
+        $healthOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null
     } else {
-        Write-Log '服务未注册：跳过启动与探活（只替换文件）' 'WARN'
+        Write-Log '没检测到在跑的服务：跳过启动与探活（只替换文件）' 'WARN'
         $healthOk = $true
     }
 
@@ -816,6 +906,11 @@ try {
                 }
                 $rollbackOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $proc2
                 if ($StopAfterCheck -and $null -ne $proc2 -and -not $proc2.HasExited) { $proc2.Kill(); $proc2.WaitForExit(5000) | Out-Null }
+            } elseif ($localStopped) {
+                Write-Log '回滚后把复制的旧版本重新拉起来'
+                $nodeExe2 = Resolve-NodeExe -Preferred $NodePath -Root $script:Root
+                Start-LocalServer -NodeExe $nodeExe2 -Root $script:Root
+                $rollbackOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null
             } else {
                 $rollbackOk = $true
             }
@@ -826,6 +921,20 @@ try {
         }
     } else {
         Write-Log '尚未开始替换文件，无需回滚' 'WARN'
+        if ($localStopped) {
+            Write-Log '把刚才停掉的本地服务重新拉起来'
+            try {
+                $nodeExeBack = Resolve-NodeExe -Preferred $NodePath -Root $script:Root
+                Start-LocalServer -NodeExe $nodeExeBack -Root $script:Root
+                if (Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null) {
+                    Write-Log '服务已恢复' 'OK'
+                } else {
+                    Write-Log '服务没有恢复，请手动启动（学生状态管理系统.cmd → 1）' 'ERROR'
+                }
+            } catch {
+                Write-Log ("恢复服务失败：{0}" -f $_.Exception.Message) 'ERROR'
+            }
+        }
     }
 
     exit 1

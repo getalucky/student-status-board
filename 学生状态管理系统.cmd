@@ -64,14 +64,15 @@ cls
 echo   ===== 更多功能 =====
 echo.
 echo   1 重置登录密码      2 检查更新         3 允许局域网访问
-echo   4 局域网测试        5 绑定 Tailscale   0 返回
+echo   4 局域网测试        5 绑定 Tailscale   6 打开备份目录   0 返回
 echo.
-if defined REMOTE_URL echo   提示：跨网地址来自 logs\tailscale-url.txt，绑定 Tailscale 后自动出现。
-echo   检查更新装完新版本后，回主菜单按 2 停、1 启，新代码才生效。
-echo   新电脑首次安装不用走这里：关掉窗口，双击项目根目录的 一键部署.cmd。
+echo   自动备份  data\backups\   每天 03:00 整库快照，保留最近 7 份（.db 文件）
+echo   手动导出  网页「设置」-^> 导出 JSON（只含学生/反馈/生成历史，不含 API Key）
+echo   新电脑首次安装不用走这里：关掉窗口，双击项目根目录的 一键部署.cmd
 echo.
-choice /c 123450 /n /m "请选择 [1-5,0返回]: "
-if errorlevel 6 goto menu
+choice /c 1234560 /n /m "请选择 [1-6,0返回]: "
+if errorlevel 7 goto menu
+if errorlevel 6 goto do_openbackup
 if errorlevel 5 goto do_tailscale
 if errorlevel 4 goto do_lantest
 if errorlevel 3 goto do_lan
@@ -90,16 +91,10 @@ call "%~dp0tools\绑定Tailscale.cmd" & goto done
 :do_lan
 call "%~dp0tools\允许局域网访问.cmd" & goto done
 :do_update
-call "%~dp0tools\检查更新.cmd"
-rem 服务不是 NSSM 托管时，update.ps1 只替换文件、不重启进程；这里问一句顺手重启
-if errorlevel 1 goto done
-echo.
-echo   如果刚才装了新版本，正在跑的服务还是旧代码。
-choice /c yn /n /m "  现在重启服务让新版本生效吗 [y=重启 / n=稍后]: "
-if errorlevel 2 goto done
-echo.
-call "%~dp0tools\停止服务.cmd"
-call "%~dp0tools\启动服务.cmd"
+call "%~dp0tools\检查更新.cmd" & goto done
+:do_openbackup
+if not exist "%~dp0data\backups" mkdir "%~dp0data\backups" 2>nul
+start "" "%~dp0data\backups"
 goto done
 :do_lantest
 call "%~dp0tools\局域网测试模式.cmd" & goto done

@@ -116,18 +116,19 @@ Node 没在 PATH 里时，把命令里的 `node.exe` / `npm.cmd` 换成实际安
 
 ```
 学生状态管理系统 1.2.7   服务:运行中
-本机   http://127.0.0.1:3210
-跨网   https://<机器名>.<tailnet>.ts.net
+本机    http://127.0.0.1:3210
+局域网  http://192.168.1.6:3210     <-- 手机连同一 Wi-Fi 用这条
+跨网    https://<机器名>.<tailnet>.ts.net   <-- 手机开 Tailscale 用这条
 
 1  启动 / 打开界面        3  更多功能
 2  停止服务              0  退出
 ```
 
-顶部显示版本号（读 `version.json`）、服务状态和本机地址；绑定过 Tailscale 还会多一行跨网地址（读 `logs\tailscale-url.txt`）。
+顶部显示版本号（读 `version.json`）、服务状态、本机和局域网地址（读 `logs\access-urls.txt`）；绑定过 Tailscale 还会多一行跨网地址（读 `logs\tailscale-url.txt`），手机要连照着抄就行。
 
-「更多功能」里折叠低频项：重置登录密码、检查更新、允许局域网访问（防火墙）、局域网测试、绑定 Tailscale。新电脑首次安装不在菜单里——双击根目录的 `一键部署.cmd`（见 §12.1）。
+「更多功能」里折叠低频项：重置登录密码、检查更新、允许局域网访问（防火墙）、局域网测试、绑定 Tailscale、打开备份目录（`data\backups\`，见 §9.1）。新电脑首次安装不在菜单里——双击根目录的 `一键部署.cmd`（见 §12.1）。
 
-每一项执行完回到菜单，不会关窗口。「检查更新」装完新版本后会问一句要不要重启服务：它不是 NSSM 托管时，更新脚本只替换文件，正在跑的进程仍是旧代码。
+每一项执行完回到菜单，不会关窗口。菜单页底部直接写清自动备份在哪（`data\backups\`，每天 03:00、保留 7 份）和手动导出在哪（网页「设置」→ 导出 JSON），新用户不用到处翻文档。
 
 带参数可以跳过菜单直接执行（桌面快捷方式用的就是这套）：
 
@@ -897,10 +898,12 @@ powershell -ExecutionPolicy Bypass -File .\deploy\uninstall.ps1
 
 1. 读本地 `version.json`，查 GitHub latest release 的 `version.json`，semver 比较，不新直接退出
 2. 下载 zip → 校验 `sha256` → 解压 → 按包内 `version.json` 的 `files_sha256` 逐文件校验
-3. 停 `StudentBoard` 服务 → 把当前程序目录备份到 `backups\app-<旧版本>\`
+3. 停服务 → 把当前程序目录备份到 `backups\app-<旧版本>\`
+
+   停之前先看它在哪跑：注册了 `StudentBoard` 服务就停服务；没有注册（用 `学生状态管理系统.cmd` 起的 node）就先按端口找到那个 node 进程停掉——它跑着会锁住 `node_modules` 里的 `.node`，覆盖会失败。端口上如果是别的程序、没法确认是本程序，脚本会直接退出让你先处理，不会硬替换。
 4. 只替换 `server/ shared/ scripts/ tools/ deploy/ web/dist/ node_modules/ package.json package-lock.json version.json README.md 学生状态管理系统.cmd`，保留 `data logs updates backups runtime`
 5. 有 `scripts\migrate.js` 就跑迁移；没有则由 `server/db.js` 启动时自动补表
-6. 起服务，30 秒内 `/api/healthz` 不通或进程退出 → 停服、回滚旧目录、重起
+6. 起服务，30 秒内 `/api/healthz` 不通或进程退出 → 停服、回滚旧目录、重起。原来是本地启动的，替换完用启动器按原样拉回来，不用你再点一次
 
 常用参数：
 
