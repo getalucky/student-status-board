@@ -3,11 +3,13 @@
     <string name="app_name">学生状态管理</string>
 
     <!--
-      服务器地址：仓库里是占位符。三种改法，优先级从高到低：
+      默认服务器地址：仓库里是占位符，App 首次启动会把它预填进设置页，用户可以改、可以一行写多个。
+      三种改法，优先级从高到低：
         1. 构建时 -PserverUrl=https://xxx.ts.net
         2. android/local.properties 里写 serverUrl=https://xxx.ts.net（本机私有，不进仓库）
         3. 直接改下面这行
-      必须是 https；壳内白名单自动取这里的 host，并放行它的子域。
+      允许 https 公网地址和 http 局域网地址（同一 Wi-Fi，如 http://192.168.1.5:3210）。
+      壳内白名单会自动取地址簿里所有 host，并放行它们的子域。
     -->
     <string name="server_url" translatable="false">https://your-machine.your-tailnet.ts.net</string>
 

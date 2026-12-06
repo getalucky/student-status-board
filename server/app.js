@@ -22,6 +22,8 @@ import feedbackRoutes from './routes/feedbacks.js';
 import generateRoutes from './routes/generate.js';
 import llmRoutes from './routes/llm.js';
 import backupRoutes from './routes/backup.js';
+import appUpdateRoutes from './routes/app-update.js';
+import appEndpointsRoutes from './routes/app-endpoints.js';
 
 const API_PREFIX = '/api';
 
@@ -115,6 +117,11 @@ export async function buildApp(overrides = {}) {
     db: pingDatabase(db),
     uptime: Math.round(process.uptime()),
   }));
+
+  // 安卓壳自动更新：免登录（壳在登录页之前就要判断版本）
+  await app.register(appUpdateRoutes, { prefix: API_PREFIX });
+  // 告诉壳这台电脑有哪些可用入口地址（换电脑/换网络时地址簿自动补全）
+  await app.register(appEndpointsRoutes, { prefix: API_PREFIX });
 
   await app.register(authRoutes, { prefix: API_PREFIX });
   await app.register(studentRoutes, { prefix: API_PREFIX });

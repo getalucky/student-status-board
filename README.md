@@ -921,16 +921,22 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1 -PackagePath .\upd
 
 ## 14. Android App 安装
 
-安卓端是原生 WebView 壳，不重写界面：安装后直接加载服务端的 ts.net 地址，页面随服务端更新，App 不用跟版。
+安卓端是原生 WebView 壳，不重写界面：安装后加载服务端页面，页面随服务端更新，App 不用跟版。
+
+**地址簿（双入口）**：设置页一行一个地址，公网 `https://<机器名>.<tailnet>.ts.net` 和局域网 `http://<电脑IP>:3210` 可以同时填。启动时并发探活 `/api/healthz`，按列表顺序取第一个通的加载——开着 Tailscale 走公网，没开就落到同一 Wi-Fi 的局域网地址，不用手动切。
+
+**地址自动补全**：连上任意一条之后，App 会问服务端要 `GET /api/app/endpoints`，把本机所有可用入口（局域网网卡私有 IPv4 + `logs\tailscale-url.txt` 里的跨网地址）并进地址簿。所以**只需手填一条能通的**，另一条自动补；换电脑、换网段也只要改一条。
 
 ### 14.1 安装现成 APK
 
 1. 把 `release\StudentStatusBoard-1.0.0.apk` 传到手机（USB、网盘、微信文件传输都行）。
 2. 手机打开 APK；首次会提示「允许安装未知来源应用」，给文件管理器/浏览器授权后继续。
-3. 安装完成后先确保手机 Tailscale 已登录同一个 tailnet，再打开 App。
+3. 打开 App，在设置页填地址（可以只填一个，也可以两个都填）：
+   - 跨网：`https://<机器名>.<tailnet>.ts.net`（手机 Tailscale 已登录同一 tailnet）
+   - 局域网：`http://<电脑IP>:3210`（手机和电脑同一 Wi-Fi，防火墙已放行 `LocalSubnet`）
 4. 包名 `com.studentboard.app`，versionName `1.0.0`，minSdk 26 / targetSdk 35（以 APK 实际清单为准）；apksigner 实测 v2 + v3 签名（v1=false，v2/v3=true），同一签名的 APK 可以直接覆盖升级。
 
-> APK 里编译进的服务器地址来自构建配置：优先 `-PserverUrl=...`，其次 `android\local.properties` 里的 `serverUrl`（本机私有，不进仓库），最后才是 `strings.xml` 的占位符。仓库里不带真实地址；换机器只改前两处之一，重新打包即可。
+> APK 里编译进的默认地址来自构建配置：优先 `-PserverUrl=...`，其次 `android\local.properties` 里的 `serverUrl`（本机私有，不进仓库），最后才是 `strings.xml` 的占位符。它只是首次启动时预填进设置页的值，用户可以改、可以加。仓库里不带真实地址；换机器只改前两处之一，重新打包即可。
 
 ### 14.2 重新打包 APK
 
@@ -947,7 +953,30 @@ cd D:\student-status-board\android
 .\gradlew.bat copyReleaseApk -PserverUrl=https://你的机器名.你的tailnet.ts.net
 ```
 
-壳自身行为：只申请 `INTERNET` 权限；只允许 HTTPS 且拒绝自签/过期证书；只放行 `server_url` 的 host 及其子域，外链交给系统浏览器；返回键先回退网页历史，到根页再退出；主文档加载失败显示内置重试页不白屏；复制反馈走原生 `copyText` 桥（不依赖浏览器剪贴板权限）。不做 iOS、不上架应用商店。
+### 14.3 自动更新（走 GitHub Releases）
+
+APK 自己查新版本，不用每次手动传包。
+
+- 版本号：`android\version.json`（`versionName` / `versionCode`），构建时可用 `-PversionName` `-PversionCode` 覆盖。
+- 检查：首屏加载完约 2.5 秒查 `GET /api/app/version`（免登录）。服务端读 `deploy\release.json` 的 `repo`，
+  查该仓库 release 里版本号最大的 `.apk` 资产——**手机不直连 GitHub**，国内网络也能用。
+- 下载：`GET /api/app/apk`，服务端缓存到 `data\cache\app-<versionCode>.apk` 后回传，下载完直接调系统安装器。
+- 弹窗点「以后再说」会记住这个版本，同一版本不再打扰；发了新版本照样会弹。
+
+安全边界：
+
+- `/api/app/endpoints`（报内网地址的接口）**只对内网 / 回环 / Tailscale CGNAT 来源返回**，公网来源 403；
+- `/api/app/apk` 下载与发出前都用 GitHub 给的 `sha256` 校验，缓存被改过会删掉重下；
+- 最终的防线是 **APK 签名**：不是同一个 keystore 签的包，Android 系统直接拒绝覆盖安装，
+  所以就算有人劫持了下载链路也装不进去。`android\keystore\` 在 `.gitignore` 里，不进仓库。
+
+发版只要把 `release\StudentStatusBoard-<x.y.z>.apk` 传到 GitHub Release 的资产里，文件名带三段版本号
+（如 `StudentStatusBoard-1.0.1.apk`），服务端就能认出来。latest release 没挂 APK 时，
+服务端会往前翻 10 个 release 找最近一个带 APK 的，所以服务端包和 APK 可以分开发。
+
+> 覆盖安装要求同一签名（`android\keystore\student-board.jks`）；换了签名只能卸载重装。
+
+壳自身行为：只申请 `INTERNET` 权限；`https` 任意主机、`http` 只收局域网/回环（公网明文直接拒），SSL 错误一律拒绝不提供「继续访问」；白名单放行地址簿里所有 host 及其子域，外链交给系统浏览器；启动并发探活 `/api/healthz` 选地址，先显示「正在连接服务器…」不白屏；返回键先回退网页历史，到根页再退出；主文档加载失败显示内置重试页（带「重试」「修改服务器地址」）；复制反馈走原生 `copyText` 桥（不依赖浏览器剪贴板权限）。不做 iOS、不上架应用商店。
 
 ---
 

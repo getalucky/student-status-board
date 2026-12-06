@@ -5,10 +5,10 @@
 - 包名：`com.studentboard.app`
 - 版本：1.0.0（versionCode 1）
 - minSdk 26 / targetSdk 35 / compileSdk 35
-- 只申请 `INTERNET` 权限；不开存储、定位、通知
-- `usesCleartextTraffic=false` + `networkSecurityConfig` 只信任系统 CA
+- 只申请 `INTERNET` + `REQUEST_INSTALL_PACKAGES`；不开存储、定位、通知
+- `usesCleartextTraffic=true` + `networkSecurityConfig` 只信任系统 CA（明文只为局域网放开，公网仍强制 https）
 - `onReceivedSslError` 一律 `cancel()`，自签/过期直接拒绝
-- 白名单只放行服务器地址的 host 及其子域，其他链接交系统浏览器
+- 白名单放行地址簿里所有 host 及其子域，其他链接交系统浏览器
 - 返回键：`canGoBack()` 先回退，到根页再退出
 - 主文档加载失败显示内置重试页（HTML），不白屏；重试页带「重试」和「修改服务器地址」两个按钮
 - JS 桥 `NativeBridge` 只暴露 `copyText(String)`，内部走系统 `ClipboardManager`
@@ -16,21 +16,72 @@
 ## 首次启动 / 修改服务器地址
 
 首次启动不会直接进网页，而是显示原生设置页：
-- 说明「手机需先连接 Tailscale；只支持 https:// 地址」
-- 一个地址输入框（会预填默认地址）
+- 说明「一行一个地址，按顺序尝试」：公网 `https://xxx.ts.net`（需开 Tailscale）+ 局域网 `http://电脑IP:3210`（同一 Wi-Fi）
+- 一个**多行**地址输入框，每行一个（会预填默认地址）
 - 「保存并连接」按钮
 
-保存后地址写入本机 `SharedPreferences`（文件 `shell_settings`，key `server_url`），之后每次启动直接进这个地址。
-之后要改：在加载失败页点「修改服务器地址」回到设置页，改完保存会重新加载。也可以在系统设置里清除应用数据，回到首次启动状态。
+> **只需填一条能通的**。连上之后壳会跟服务端要一次可用地址（见下面「地址自动补全」），
+> 另一条自己会补进来，换电脑/换网段也一样。
+
+保存后地址簿写入本机 `SharedPreferences`（文件 `shell_settings`，key `server_urls`，JSON 数组；旧版单值 key `server_url` 会自动迁进来），之后每次启动**并发探活** `/api/healthz`，按列表顺序取第一个通的加载。
+之后要改：在加载失败页点「修改服务器地址」回到设置页，改完保存会重新选路。也可以在系统设置里清除应用数据，回到首次启动状态。
 
 **默认地址优先级（从高到低）：**
 
-1. `SharedPreferences` 里保存过的值（用户填过就以它为准）
+1. `SharedPreferences` 里保存过的地址簿（用户填过就以它为准）
 2. `BuildConfig.SERVER_URL`：构建时 `-PserverUrl=https://xxx.ts.net`，或 `android/local.properties` 里写 `serverUrl=https://xxx.ts.net`（本机私有，不进仓库）
 3. `app/src/main/res/values/strings.xml` 的 `server_url`（仓库里是占位符 `https://your-machine.your-tailnet.ts.net`）
 
-输入校验：不写 scheme 会自动补 `https://`；只接受 https；host 不能为空；http 或非法地址会在输入框下方报错并且不保存。
-壳内域名白名单在保存时从地址解析，只放行该 host 及其子域，换地址不用改 Java 代码。
+输入校验：
+- 不写 scheme 自动补 `https://`；
+- `https://` 任意主机都收（公网 / Tailscale）；
+- `http://` **只收局域网地址**：`127.x`、`10.x`、`172.16-31.x`、`192.168.x`、`169.254.x`、`localhost`、`*.local`、`*.lan`；
+- 公网 `http://` 会被拒（明文不出内网），非法地址在输入框下方报错且不保存。
+
+壳内域名白名单取地址簿里所有 host 及其子域，换地址不用改 Java 代码。
+
+## 地址自动补全
+
+连上任意一个入口之后（约 2.5 秒），壳会请求 `GET /api/app/endpoints`（免登录），把服务端报出来的地址并进本地地址簿：
+
+- 局域网：服务端从本机网卡取私有 IPv4（`10.x` / `172.16-31.x` / `192.168.x`），
+  自动跳过 `vEthernet`、VMware、VirtualBox、Tailscale、WSL 这些虚拟网卡；
+- 跨网：读 `logs\tailscale-url.txt`（`tailscale-serve.ps1` 写的最终地址），没有再回退问
+  `tailscale status --json` 要本机 DNSName。
+
+效果：第一次只要填一条能通的地址，另一条会自动补上；换电脑、换网段之后也只需要改一条，
+剩下的服务端会告诉你。合并规则是**只追加、不覆盖**，用户手填的顺序和内容不会被冲掉。
+
+探活也做了加强：不再只看 HTTP 状态码，会校验 `/api/healthz` 返回体里有没有 `"ok"`——
+这样 Tailscale 没配 `serve` 时 443 上的默认响应不会被误当成服务可用。
+
+## 自动更新（GitHub Releases）
+
+版本号在 `android/version.json`：
+
+```json
+{ "versionName": "1.0.1", "versionCode": 10001 }
+```
+
+`build.gradle` 读它，也支持命令行覆盖：`-PversionName=1.0.2 -PversionCode=10002`。
+`versionCode` 不写时按 `x*10000 + y*100 + z` 从 versionName 算，和服务端 `versionCodeOf()` 一致。
+
+流程：
+
+1. 首屏加载完约 2.5 秒后，壳请求 `GET /api/app/version`（免登录）——**由服务端代理查 GitHub**，手机不直连；
+2. 服务端读 `deploy/release.json` 的 `repo`，查 latest release（该 release 没有 APK 就往前翻 10 个），
+   返回其中版本号最大的 `.apk` 资产；
+3. 服务端给的 `versionCode` 比壳的 `BuildConfig.VERSION_CODE` 大 → 原生弹框「发现新版本 x.y.z」（带 release 说明前 200 字）；
+4. 点「立即更新」→ `DownloadManager` 下 `GET /api/app/apk`（服务端先缓存到 `data/cache/app-<versionCode>.apk`，再回传；手机只跟本机服务说话），下完直接调系统安装器；
+5. 点「以后再说」→ 记住这个 versionCode，同版本不再弹；发了新版本仍然会弹。
+
+权限：`REQUEST_INSTALL_PACKAGES`。Android 8+ 首次安装会要求「允许安装未知来源应用」，壳会自动跳到那个设置页，授权后回到 App 再点一次。
+
+注意：
+
+- 覆盖安装要求同一签名（`android/keystore/student-board.jks`），换签名只能卸载重装；
+- APK 资产名必须是 `StudentStatusBoard-<x.y.z>.apk`，服务端从文件名解析版本；
+- 检查失败（GitHub 不可达、`deploy/release.json` 没配置 repo）会静默跳过，不影响正常使用。
 
 ```xml
 <string name="server_url" translatable="false">https://your-machine.your-tailnet.ts.net</string>
