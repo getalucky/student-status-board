@@ -43,6 +43,91 @@ if (VOCABULARY.length !== 20) {
 /** 文本里出现这么多个不同标签，基本可以判定模型在复读词表/提示词，不是真的在选标签 */
 const ECHO_THRESHOLD = 10;
 
+/** 标签 → 词表类别（positive / attention / status） */
+const CATEGORY_OF_TAG = new Map();
+for (const group of VOCAB_CATEGORIES) {
+  const key = typeof group.key === 'string' ? group.key.trim() : '';
+  if (!key || !Array.isArray(group.tags)) continue;
+  for (const tag of group.tags) {
+    const label = String(tag).trim();
+    if (label) CATEGORY_OF_TAG.set(label, key);
+  }
+}
+
+/** 词表类别 key（词表里查不到的返回 null） */
+export function tagCategoryKey(tag) {
+  return typeof tag === 'string' ? (CATEGORY_OF_TAG.get(tag) ?? null) : null;
+}
+
+/**
+ * 「非正向」类别：需关注 / 状态类。
+ * 正向表现可以只凭「做得好」下结论；这两类必须有明确的问题描述做依据，
+ * 否则就是模型凭印象编的（例：反馈全是夸奖却给出「记忆不牢」）。
+ */
+const NON_POSITIVE_CATEGORIES = new Set(['attention', 'status']);
+
+/**
+ * 反馈里出现这些词，说明老师确实写了「问题 / 待改进」，非正向标签才算有依据。
+ * 宁可漏判也不误杀：这里只放明确的负面表达，不放「问题」「提高」这类中性词。
+ */
+export const PROBLEM_EVIDENCE_HINTS = Object.freeze([
+  // 记忆
+  '忘记', '忘了', '忘带', '记不住', '记不清', '记不牢', '遗忘', '没记住',
+  // 理解 / 基础
+  '不会', '不懂', '不理解', '没弄懂', '听不懂', '跟不上', '落后', '较弱', '比较弱', '薄弱',
+  '较差', '比较差', '不足', '缺乏', '欠缺', '有待', '需要加强', '要加强', '还需要', '需要提高',
+  // 依赖老师
+  '需要老师', '老师提醒', '要提醒', '提醒', '催促', '盯着', '依赖', '手把手', '单独辅导', '单独教',
+  // 主动 / 效率
+  '磨蹭', '拖沓', '拖拉', '拖延', '不主动', '不太主动', '积极性不高',
+  // 情绪 / 畏难
+  '放弃', '畏难', '气馁', '抵触', '抗拒', '不敢', '没信心', '不自信',
+  // 注意力
+  '注意力不集中', '分心', '走神', '不专注', '不专心', '话多', '说话', '吵闹', '开小差', '东张西望',
+  // 粗心
+  '粗心', '马虎', '漏掉', '出错', '写错', '算错', '笔误',
+  // 状态
+  '情绪', '波动', '起伏', '瓶颈', '适应期', '浮躁', '状态不稳', '不稳定',
+  // 直接的问题描述
+  '缺点', '不够', '不太行', '不行', '太难', '吃力',
+]);
+
+/** 中文表述太散，靠关键词补不齐的常见说法用正则兜住（只放明确的问题描述） */
+const PROBLEM_EVIDENCE_PATTERNS = Object.freeze([
+  /话[^，。；\n]{0,6}(多|吵)/, // 话比较多 / 话还是多
+  /(不太|不很|没有)(专注|认真|主动|自信|耐心|敢)/, // 不太专注 / 没有耐心
+]);
+
+/** 反馈文本里有没有「问题 / 待改进」的依据 */
+export function hasProblemEvidence(text) {
+  if (typeof text !== 'string' || !text) return false;
+  if (PROBLEM_EVIDENCE_PATTERNS.some((pattern) => pattern.test(text))) return true;
+  return PROBLEM_EVIDENCE_HINTS.some((hint) => text.includes(hint));
+}
+
+/**
+ * 剔除没有依据的非正向标签（需关注 / 状态类）。
+ * 反馈里完全找不到问题描述时，这些标签就是凭空来的，直接丢掉；
+ * 正向标签不受影响。
+ * @param {string[]} tags 已通过词表校验的标签
+ * @param {string} feedbackText 参与判断的反馈原文（多条用换行拼接）
+ * @returns {{tags: string[], dropped: string[]}}
+ */
+export function dropUngroundedTags(tags, feedbackText) {
+  const list = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string') : [];
+  if (!list.length) return { tags: [], dropped: [] };
+  if (hasProblemEvidence(feedbackText)) return { tags: [...list], dropped: [] };
+
+  const kept = [];
+  const dropped = [];
+  for (const tag of list) {
+    const category = tagCategoryKey(tag);
+    if (category && NON_POSITIVE_CATEGORIES.has(category)) dropped.push(tag);
+    else kept.push(tag);
+  }
+  return { tags: kept, dropped };
+}
+
 const WRAP_QUOTES = '"\'`“”‘’「」『』';
 const LEADING_BULLETS = /^[\s\-*•·▪◦‣–—+]+/;
 const LEADING_NUMBERING = /^(?:[（(]\d{1,2}[)）]|[【\[]\d{1,2}[】\]]|\d{1,2}\s*[.、)）:：]|[①-⑳])\s*/;

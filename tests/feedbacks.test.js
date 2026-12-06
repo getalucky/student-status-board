@@ -62,6 +62,7 @@ test('录入反馈：保存 happened_at，并同步更新标签', async () => {
   const system = tagReq.body.messages.find((m) => m.role === 'system').content;
   assert.ok(system.includes('进步明显'), 'system 应包含固定词表');
   assert.ok(system.includes('情绪波动'));
+  assert.ok(system.includes('正向表现') && system.includes('需关注'), 'system 应把词表按类别分组');
   assert.equal(tagReq.body.model, 'mock-small');
   assert.equal(tagReq.body.stream, false);
   assert.equal(tagReq.body.max_tokens, 2048, '推理模型思考 token 也算在 max_tokens 内');
@@ -209,8 +210,55 @@ test('标签全部无效：保留旧标签且 tags_updated:false', async () => {
   assert.deepEqual(detail.tags, oldTags, '旧标签必须保留');
 });
 
-test('模型输出带代码块 / 前后废话也能解析', async () => {
-  mock.state.tagReply = '好的，结果如下：\n```json\n{"tags": ["思维活跃"]}\n```';
+test('反馈全是夸奖但模型给了负面标签：无依据的负面标签被丢弃', async () => {
+  mock.state.tagReply = '{"tags":["记忆不牢","理解力强"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '能够记得以前课堂上学习的搭建内容，带到下一节课使用，而且较快理解程序，能够独立编写、调试',
+    ...llmBody(),
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.tags_updated, true);
+  assert.deepEqual(body.tags, ['理解力强'], '夸奖类反馈不能出现「记忆不牢」');
+  assert.deepEqual(body.ungrounded, ['记忆不牢']);
+
+  const detail = (await ctx.client.call('GET', `/api/students/${student.id}`)).json();
+  assert.deepEqual(detail.tags, ['理解力强']);
+});
+
+test('模型只给无依据的负面标签：保留旧标签、reason=UNGROUNDED_TAGS', async () => {
+  mock.state.tagReply = '{"tags":["专注度高"]}';
+  const first = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '上课很专注',
+    ...llmBody(),
+  });
+  assert.deepEqual(first.json().tags, ['专注度高']);
+
+  mock.state.tagReply = '{"tags":["记忆不牢","缺乏自信"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '今天搭建完成得又快又好，还主动教了同学',
+    ...llmBody(),
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.tags_updated, false);
+  assert.equal(body.reason, 'UNGROUNDED_TAGS');
+  assert.deepEqual(body.ungrounded, ['记忆不牢', '缺乏自信']);
+  assert.deepEqual(body.tags, ['专注度高'], '旧标签必须保留');
+});
+
+test('反馈里确实写了问题：负面标签正常保留', async () => {
+  mock.state.tagReply = '{"tags":["畏难情绪","思维活跃"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '遇到履带搭建不稳的问题，总是想着放弃，在老师帮助下才完成',
+    ...llmBody(),
+  });
+  assert.equal(res.statusCode, 201);
+  assert.deepEqual(res.json().tags, ['畏难情绪', '思维活跃']);
+  assert.equal(res.json().ungrounded, undefined);
+});
+
+test('模型输出带代码块 / 前后废话也能解析', async () => {  mock.state.tagReply = '好的，结果如下：\n```json\n{"tags": ["思维活跃"]}\n```';
   const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
     content: '课堂反应很快',
     ...llmBody(),

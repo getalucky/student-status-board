@@ -3,7 +3,7 @@
  * 取该生最近 N 条（默认 10）反馈 + 固定词表交给模型，校验后落库。
  * 失败不抛：返回 tags_updated:false + reason，由路由决定是否降级为 200。
  */
-import { MAX_TAGS, extractTagArray, isVocabularyEcho, normalizeTags } from './tags.js';
+import { MAX_TAGS, dropUngroundedTags, extractTagArray, isVocabularyEcho, normalizeTags } from './tags.js';
 import { buildTagMessages } from './prompts.js';
 
 /**
@@ -78,12 +78,31 @@ export async function computeTags({ llm, repo, cfg, student, credential }, optio
     };
   }
 
-  const updated = repo.setTags(student.id, normalized.tags);
+  // 第二道闸：词表校验只能保证「词是对的」，管不了「话是错的」。
+  // 反馈里完全没有问题描述时，需关注 / 状态类标签属于凭空猜测，一律丢掉。
+  const evidenceText = feedbacks.map((f) => f.content ?? '').join('\n');
+  const guarded = dropUngroundedTags(normalized.tags, evidenceText);
+
+  if (!guarded.tags.length) {
+    const preview = typeof content === 'string' ? content.slice(0, 500) : '';
+    return {
+      tags: student.tags,
+      tags_updated: false,
+      reason: 'UNGROUNDED_TAGS',
+      dropped: [...(normalized.dropped ?? []), ...guarded.dropped],
+      ungrounded: guarded.dropped,
+      raw_preview: preview,
+      message: `模型给出的标签在反馈里找不到依据（${guarded.dropped.join('、')}），已保留旧标签`,
+    };
+  }
+
+  const updated = repo.setTags(student.id, guarded.tags);
   return {
     tags: updated.tags,
     tags_at: updated.tags_at,
     tags_updated: true,
-    dropped: normalized.dropped,
+    dropped: [...(normalized.dropped ?? []), ...guarded.dropped],
+    ...(guarded.dropped.length ? { ungrounded: guarded.dropped } : {}),
     truncated: normalized.truncated,
   };
 }

@@ -4,8 +4,11 @@ import {
   MAX_TAGS,
   VOCABULARY,
   cleanTagCandidate,
+  dropUngroundedTags,
   extractTagArray,
+  hasProblemEvidence,
   normalizeTags,
+  tagCategoryKey,
 } from '../server/lib/tags.js';
 
 function tagsOf(text) {
@@ -90,3 +93,46 @@ test('没有可识别标签：null / invalid', () => {
   assert.equal(normalizeTags([]).valid, false);
   assert.equal(normalizeTags(['完全无关']).valid, false);
 });
+
+test('标签能查到类别', () => {
+  assert.equal(tagCategoryKey('进步明显'), 'positive');
+  assert.equal(tagCategoryKey('记忆不牢'), 'attention');
+  assert.equal(tagCategoryKey('情绪波动'), 'status');
+  assert.equal(tagCategoryKey('瞎编的'), null);
+});
+
+test('全是夸奖的反馈：非正向标签判为无依据并丢掉', () => {
+  const text =
+    '能够记得以前课堂上学习的搭建内容，带到下一节课使用，而且较快理解程序，能够独立编写、调试';
+  assert.equal(hasProblemEvidence(text), false);
+  const result = dropUngroundedTags(['记忆不牢', '理解力强'], text);
+  assert.deepEqual(result.tags, ['理解力强']);
+  assert.deepEqual(result.dropped, ['记忆不牢']);
+});
+
+test('反馈里写了问题：非正向标签保留', () => {
+  const text = '遇到履带搭建不稳等问题，总是想着放弃，在老师给予一定帮助后才完成搭建。';
+  assert.equal(hasProblemEvidence(text), true);
+  assert.deepEqual(dropUngroundedTags(['思维活跃', '畏难情绪'], text).tags, ['思维活跃', '畏难情绪']);
+});
+
+test('状态类标签同样要有依据', () => {
+  const praise = '今天搭建很快就完成了，程序也一次通过';
+  assert.deepEqual(dropUngroundedTags(['进步明显', '情绪波动'], praise).tags, ['进步明显']);
+  const troubled = '这周情绪有点波动，状态起伏比较大';
+  assert.deepEqual(dropUngroundedTags(['情绪波动', '状态起伏'], troubled).tags, ['情绪波动', '状态起伏']);
+});
+
+test('「话还是比较多」这类中式表述也算问题依据', () => {
+  assert.equal(hasProblemEvidence('程序上听老师得思路讲解就能逐步完成。就是话还是比较多'), true);
+  assert.equal(hasProblemEvidence('上课不太专注，容易走神'), true);
+  assert.equal(hasProblemEvidence('搭建得又快又好，还主动教了同学'), false);
+});
+
+test('只丢掉无依据的非正向标签，正向标签一个不少', () => {
+  const text = '上课能够主动完成老师布置的任务，总是第一个完成';
+  const result = dropUngroundedTags(['积极性高', '专注度高', '基础薄弱', '瓶颈期'], text);
+  assert.deepEqual(result.tags, ['积极性高', '专注度高']);
+  assert.deepEqual(result.dropped, ['基础薄弱', '瓶颈期']);
+});
+

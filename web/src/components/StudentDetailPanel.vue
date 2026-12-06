@@ -354,6 +354,12 @@ async function submitFeedback() {
     feedbackContent.value = ''
     ElMessage.success('反馈已保存')
     await Promise.all([loadFeedbacks(), store.fetchAll()])
+    const ungrounded = Array.isArray(response?.ungrounded)
+      ? response.ungrounded.filter((item): item is string => typeof item === 'string')
+      : []
+    if (ungrounded.length) {
+      ElMessage.warning(`反馈里没有对应描述，已丢弃标签：${ungrounded.join('、')}`)
+    }
     if (response && response.tags_updated === false) {
       const reasonText =
         typeof response.message === 'string' && response.message.trim()
@@ -431,6 +437,9 @@ async function refreshTags() {
     const tags = Array.isArray(response?.tags)
       ? response.tags.filter((item): item is string => typeof item === 'string')
       : []
+    const ungrounded = Array.isArray(response?.ungrounded)
+      ? response.ungrounded.filter((item): item is string => typeof item === 'string')
+      : []
     if (response?.tags_updated === true) {
       store.patchLocal(props.student.id, { tags, tags_at: Date.now() })
       ElMessage.success('标签已刷新')
@@ -445,6 +454,9 @@ async function refreshTags() {
       ElMessage.success('标签已刷新')
     } else {
       ElMessage.success('标签已刷新')
+    }
+    if (ungrounded.length) {
+      ElMessage.warning(`反馈里没有对应描述，已丢弃标签：${ungrounded.join('、')}`)
     }
     await store.fetchAll()
   } catch (error) {
