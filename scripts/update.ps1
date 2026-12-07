@@ -505,6 +505,13 @@ $items = @('server', 'shared', 'scripts', 'tools', 'deploy', 'web\dist', 'node_m
 $tempFiles = New-Object System.Collections.ArrayList
 
 try {
+    # GitHub 连不上时要靠 updates\ 里的离线包，所以在查版本之前就把目录建好，
+    # 免得用户按提示去放包时发现「没有这个文件夹」。
+    $updatesDir = Join-Path $script:Root 'updates'
+    if (-not (Test-Path -LiteralPath $updatesDir)) {
+        New-Item -ItemType Directory -Path $updatesDir -Force | Out-Null
+        Write-Log "已创建更新包目录：$updatesDir"
+    }
     # ------------------------------------------------------------ 找更新
     if (-not [string]::IsNullOrWhiteSpace($PackagePath)) {
         $zipFull = (Resolve-Path -LiteralPath $PackagePath).Path
