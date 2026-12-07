@@ -201,9 +201,10 @@ function Get-ManifestFromZip {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
-        $entries = @($zip.Entries | Where-Object { $_.FullName -match '(^|/)version\.json$' })
+        # zip 条目可能是 / 也可能是 \（.NET Framework 的 CreateFromDirectory 在 Windows 上写反斜杠），两种都要认
+        $entries = @($zip.Entries | Where-Object { $_.FullName -match '(^|[\\/])version\.json$' })
         if ($entries.Count -eq 0) { return $null }
-        $entry = $entries | Sort-Object { $_.FullName.Split('/').Count } | Select-Object -First 1
+        $entry = $entries | Sort-Object { $_.FullName.Split([char[]]@('/', '\')).Count } | Select-Object -First 1
         $stream = $entry.Open()
         try {
             $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
@@ -351,23 +352,39 @@ function Get-PortListenerInfo {
     return $null
 }
 
-# 没有 NSSM 服务时：用启动器把服务拉起来（沿用 0.0.0.0 + COOKIE_SECURE=auto，写 logs\server.pid）
+# 没有 NSSM 服务时：直接起 server/index.js（沿用 0.0.0.0 + COOKIE_SECURE=auto）。
+# 不套启动器：这里要拿到进程句柄，替换失败回滚时才能先把它停掉再还原文件。
 function Start-LocalServer {
-    param([string]$NodeExe, [string]$Root)
+    param([string]$NodeExe, [string]$Root, [int]$Port)
     $logDir = Join-Path $Root 'logs'
     if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-    $launcher = Join-Path $Root 'scripts\launch.mjs'
-    $prevOpen = $env:LAUNCH_NO_OPEN
-    $prevPause = $env:SSB_NO_PAUSE
-    $env:LAUNCH_NO_OPEN = '1'
-    $env:SSB_NO_PAUSE = '1'
+    $oldPort = $env:PORT; $oldHost = $env:HOST; $oldSecure = $env:COOKIE_SECURE
+    $env:PORT = "$Port"; $env:HOST = '0.0.0.0'; $env:COOKIE_SECURE = 'auto'
     try {
-        Start-Process -FilePath $NodeExe -ArgumentList ('"' + $launcher + '"') -WorkingDirectory $Root -WindowStyle Hidden `
+        $proc = Start-Process -FilePath $NodeExe -ArgumentList 'server/index.js' -WorkingDirectory $Root -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput (Join-Path $logDir 'update-launch.out.log') `
-            -RedirectStandardError (Join-Path $logDir 'update-launch.err.log') | Out-Null
+            -RedirectStandardError (Join-Path $logDir 'update-launch.err.log')
     } finally {
-        $env:LAUNCH_NO_OPEN = $prevOpen
-        $env:SSB_NO_PAUSE = $prevPause
+        $env:PORT = $oldPort; $env:HOST = $oldHost; $env:COOKIE_SECURE = $oldSecure
+    }
+    try { Set-Content -LiteralPath (Join-Path $logDir 'server.pid') -Value $proc.Id -Encoding ascii } catch { }
+    return $proc
+}
+
+# 回滚前先停掉本次刚起的进程，否则 node_modules 里的 .node 被锁，还原会「拒绝访问」
+function Stop-LocalServerQuiet {
+    param([int]$Port, $Process)
+    if ($null -ne $Process -and -not $Process.HasExited) {
+        try { $Process.Kill(); $Process.WaitForExit(10000) | Out-Null } catch { }
+    }
+    $listener = Get-PortListenerInfo -Port $Port
+    if ($null -ne $listener) {
+        try { Stop-Process -Id $listener.Id -Force -ErrorAction Stop } catch { & taskkill /PID $listener.Id /F | Out-Null }
+        $deadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $deadline) {
+            if ($null -eq (Get-PortListenerInfo -Port $Port)) { break }
+            Start-Sleep -Milliseconds 300
+        }
     }
 }
 
@@ -570,12 +587,21 @@ try {
     }
 
     if ($null -eq $candidate) {
+        $updatesHint = Join-Path $script:Root 'updates'
         if ($CheckOnly) {
             if ($githubFailed) { Write-Log '检查更新失败：GitHub 不可达，且 updates\ 里没有本地更新包。' 'ERROR'; exit 2 }
             Write-Log '检查更新失败：deploy\release.json 还没配置 repo（当前是占位符），updates\ 里也没有更新包。' 'ERROR'
             exit 2
         }
-        throw '没有找到可用的更新：先把 deploy\release.json 的 repo 改成 owner/name，或把 zip + version.json 放进 updates\。'
+        if ($githubFailed) {
+            # 这台机器连不上 GitHub（国内网络常见）：给出可照做的离线更新步骤，别只说「配置 repo」
+            throw ("GitHub 连不上，没法在线查版本。手动更新：`n" +
+                "  1) 在能上网的电脑下载新版 zip（例如 student-status-board-<版本>.zip）；`n" +
+                "  2) 把它放进这台机器的：$updatesHint `n" +
+                "  3) 再点一次「检查更新」——包内自带 version.json，不用另外拷清单。")
+        }
+        throw ("没有找到可用的更新：deploy\release.json 的 repo 没配置好（当前是占位符），updates\ 里也没有更新包。`n" +
+            "  要么把 repo 改成 owner/name，要么把 zip 放进 $updatesHint。")
     }
 
     Write-Log ("候选版本：{0}（来源：{1}）" -f $candidate.Version, $candidate.Source)
@@ -833,15 +859,16 @@ try {
         }
         $healthOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $startedProcess
     } elseif ($localStopped) {
-        Write-Log '用启动器把服务重新拉起来（沿用原来的监听地址和 Cookie 策略）'
-        Start-LocalServer -NodeExe $nodeExe -Root $script:Root
-        $healthOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null
+        Write-Log '把服务重新拉起来（沿用原来的监听地址和 Cookie 策略）'
+        $startedProcess = Start-LocalServer -NodeExe $nodeExe -Root $script:Root -Port $Port
+        # 换完 node_modules 后首次启动可能比平时慢（杀软扫、冷启动），给足 90 秒
+        $healthOk = Wait-Health -Port $Port -TimeoutSec ([Math]::Max($HealthTimeoutSec, 90)) -Process $startedProcess
     } else {
         Write-Log '没检测到在跑的服务：跳过启动与探活（只替换文件）' 'WARN'
         $healthOk = $true
     }
 
-    if (-not $healthOk) { throw ("启动后 {0} 秒内 /api/healthz 未通过或进程退出" -f $HealthTimeoutSec) }    Write-Log "健康检查通过：http://127.0.0.1:$Port/api/healthz" 'OK'
+    if (-not $healthOk) { throw '启动后 /api/healthz 没通过或进程退出（看 logs\update-launch.err.log 或 server.err.log）' }    Write-Log "健康检查通过：http://127.0.0.1:$Port/api/healthz" 'OK'
 
     if ($StopAfterCheck -and $null -ne $startedProcess -and -not $startedProcess.HasExited) {
         $startedProcess.Kill()
@@ -862,6 +889,11 @@ try {
     if ($null -ne $backupDir -and (Test-Path -LiteralPath $backupDir)) {
         Write-Log "开始回滚：从 $backupDir 恢复" 'WARN'
         try {
+            # 本地起的进程还攥着 node_modules 里的 .node，不先停掉还原会「拒绝访问」
+            if ($localStopped) {
+                Write-Log '先停掉本次刚起的本地服务，避免回滚时文件被占用'
+                Stop-LocalServerQuiet -Port $Port -Process $startedProcess
+            }
             foreach ($item in $items) {
                 $src = Join-Path $backupDir $item
                 if (-not (Test-Path -LiteralPath $src)) { continue }
@@ -909,8 +941,8 @@ try {
             } elseif ($localStopped) {
                 Write-Log '回滚后把复制的旧版本重新拉起来'
                 $nodeExe2 = Resolve-NodeExe -Preferred $NodePath -Root $script:Root
-                Start-LocalServer -NodeExe $nodeExe2 -Root $script:Root
-                $rollbackOk = Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null
+                $rollbackProc = Start-LocalServer -NodeExe $nodeExe2 -Root $script:Root -Port $Port
+                $rollbackOk = Wait-Health -Port $Port -TimeoutSec ([Math]::Max($HealthTimeoutSec, 90)) -Process $rollbackProc
             } else {
                 $rollbackOk = $true
             }
@@ -925,8 +957,8 @@ try {
             Write-Log '把刚才停掉的本地服务重新拉起来'
             try {
                 $nodeExeBack = Resolve-NodeExe -Preferred $NodePath -Root $script:Root
-                Start-LocalServer -NodeExe $nodeExeBack -Root $script:Root
-                if (Wait-Health -Port $Port -TimeoutSec $HealthTimeoutSec -Process $null) {
+                $restoredProc = Start-LocalServer -NodeExe $nodeExeBack -Root $script:Root -Port $Port
+                if (Wait-Health -Port $Port -TimeoutSec ([Math]::Max($HealthTimeoutSec, 90)) -Process $restoredProc) {
                     Write-Log '服务已恢复' 'OK'
                 } else {
                     Write-Log '服务没有恢复，请手动启动（学生状态管理系统.cmd → 1）' 'ERROR'
