@@ -6,7 +6,7 @@ import {
   cleanTagCandidate,
   dropUngroundedTags,
   extractTagArray,
-  hasProblemEvidence,
+  hasTagEvidence,
   normalizeTags,
   tagCategoryKey,
 } from '../server/lib/tags.js';
@@ -104,7 +104,7 @@ test('标签能查到类别', () => {
 test('全是夸奖的反馈：非正向标签判为无依据并丢掉', () => {
   const text =
     '能够记得以前课堂上学习的搭建内容，带到下一节课使用，而且较快理解程序，能够独立编写、调试';
-  assert.equal(hasProblemEvidence(text), false);
+  assert.equal(hasTagEvidence('记忆不牢', text), false);
   const result = dropUngroundedTags(['记忆不牢', '理解力强'], text);
   assert.deepEqual(result.tags, ['理解力强']);
   assert.deepEqual(result.dropped, ['记忆不牢']);
@@ -112,7 +112,7 @@ test('全是夸奖的反馈：非正向标签判为无依据并丢掉', () => {
 
 test('反馈里写了问题：非正向标签保留', () => {
   const text = '遇到履带搭建不稳等问题，总是想着放弃，在老师给予一定帮助后才完成搭建。';
-  assert.equal(hasProblemEvidence(text), true);
+  assert.equal(hasTagEvidence('畏难情绪', text), true);
   assert.deepEqual(dropUngroundedTags(['思维活跃', '畏难情绪'], text).tags, ['思维活跃', '畏难情绪']);
 });
 
@@ -123,10 +123,34 @@ test('状态类标签同样要有依据', () => {
   assert.deepEqual(dropUngroundedTags(['情绪波动', '状态起伏'], troubled).tags, ['情绪波动', '状态起伏']);
 });
 
-test('「话还是比较多」这类中式表述也算问题依据', () => {
-  assert.equal(hasProblemEvidence('程序上听老师得思路讲解就能逐步完成。就是话还是比较多'), true);
-  assert.equal(hasProblemEvidence('上课不太专注，容易走神'), true);
-  assert.equal(hasProblemEvidence('搭建得又快又好，还主动教了同学'), false);
+test('「话还是比较多」这类中式表述也算注意力依据', () => {
+  assert.equal(hasTagEvidence('注意力不集中', '程序上听老师得思路讲解就能逐步完成。就是话还是比较多'), true);
+  assert.equal(hasTagEvidence('注意力不集中', '上课不太专注，容易走神'), true);
+  assert.equal(hasTagEvidence('注意力不集中', '搭建得又快又好，还主动教了同学'), false);
+});
+
+test('逐标签判据：轻微提醒不再被翻译成重标签（黄泳棋那两条）', () => {
+  const text = [
+    '能够比较快的理解辩证的逻辑以及程序语法的运用。唯一的缺点就是经常忘记拿自己上课的笔记本来上课，有时候要用到之前课上一些内容时找不到相关的知识点',
+    '对新知识掌握的不错，能够顺利完成课堂内容，只不过有个别任务需要老师提醒、检查',
+  ].join('\n');
+  // 忘带笔记本 ≠ 记忆不牢 / 粗心；「需要老师提醒、检查」≠ 主动性不足
+  assert.equal(hasTagEvidence('粗心马虎', text), false);
+  assert.equal(hasTagEvidence('主动性不足', text), false);
+  assert.equal(hasTagEvidence('记忆不牢', text), false);
+  const result = dropUngroundedTags(['理解力强', '粗心马虎', '主动性不足'], text);
+  assert.deepEqual(result.tags, ['理解力强']);
+  assert.deepEqual(result.dropped, ['粗心马虎', '主动性不足']);
+});
+
+test('逐标签判据：反复出现的问题照样给负面标签', () => {
+  const text = '每次上课都要老师催才动手，作业也经常拖到最后一刻，记不住上节课讲的内容';
+  assert.equal(hasTagEvidence('主动性不足', text), true);
+  assert.equal(hasTagEvidence('作业拖延', text), true);
+  assert.equal(hasTagEvidence('记忆不牢', text), true);
+  const result = dropUngroundedTags(['主动性不足', '作业拖延', '记忆不牢'], text);
+  assert.deepEqual(result.tags, ['主动性不足', '作业拖延', '记忆不牢']);
+  assert.deepEqual(result.dropped, []);
 });
 
 test('只丢掉无依据的非正向标签，正向标签一个不少', () => {

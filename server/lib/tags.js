@@ -61,54 +61,46 @@ export function tagCategoryKey(tag) {
 
 /**
  * 「非正向」类别：需关注 / 状态类。
- * 正向表现可以只凭「做得好」下结论；这两类必须有明确的问题描述做依据，
- * 否则就是模型凭印象编的（例：反馈全是夸奖却给出「记忆不牢」）。
+ * 正向表现可以只凭「做得好」下结论；这两类必须有明确的问题描述做依据。
  */
 const NON_POSITIVE_CATEGORIES = new Set(['attention', 'status']);
 
 /**
- * 反馈里出现这些词，说明老师确实写了「问题 / 待改进」，非正向标签才算有依据。
- * 宁可漏判也不误杀：这里只放明确的负面表达，不放「问题」「提高」这类中性词。
+ * 每个负面标签自己的判据：反馈原文命中该标签自己的说法才放行。
+ *
+ * 以前是「全文出现任一负面词就全放行」，于是「忘记带笔记本」能推出「粗心马虎」、
+ * 「个别任务需要老师提醒、检查」能推出「主动性不足」——轻微提醒被翻译成重标签。
+ * 判据写得偏窄：宁可漏判，也不乱扣帽子。
  */
-export const PROBLEM_EVIDENCE_HINTS = Object.freeze([
-  // 记忆
-  '忘记', '忘了', '忘带', '记不住', '记不清', '记不牢', '遗忘', '没记住',
-  // 理解 / 基础
-  '不会', '不懂', '不理解', '没弄懂', '听不懂', '跟不上', '落后', '较弱', '比较弱', '薄弱',
-  '较差', '比较差', '不足', '缺乏', '欠缺', '有待', '需要加强', '要加强', '还需要', '需要提高',
-  // 依赖老师
-  '需要老师', '老师提醒', '要提醒', '提醒', '催促', '盯着', '依赖', '手把手', '单独辅导', '单独教',
-  // 主动 / 效率
-  '磨蹭', '拖沓', '拖拉', '拖延', '不主动', '不太主动', '积极性不高',
-  // 情绪 / 畏难
-  '放弃', '畏难', '气馁', '抵触', '抗拒', '不敢', '没信心', '不自信',
-  // 注意力
-  '注意力不集中', '分心', '走神', '不专注', '不专心', '话多', '说话', '吵闹', '开小差', '东张西望',
-  // 粗心
-  '粗心', '马虎', '漏掉', '出错', '写错', '算错', '笔误',
-  // 状态
-  '情绪', '波动', '起伏', '瓶颈', '适应期', '浮躁', '状态不稳', '不稳定',
-  // 直接的问题描述
-  '缺点', '不够', '不太行', '不行', '太难', '吃力',
-]);
+export const NEGATIVE_TAG_CRITERIA = Object.freeze({
+  // 上课说话/吵闹/走神才叫注意力，光"和同学说话"这种一笔带过不算
+  注意力不集中: /(注意力不集中|不专注|不专心|不专一|分心|走神|开小差|东张西望|话[^，。；\n]{0,6}(多|吵)|(上课|课堂|和同学)[^，。；\n]{0,6}(说话|聊天|吵闹)|需要[^，。；\n]{0,6}提醒[^，。；\n]{0,6}(回到|集中|注意))/,
+  // 要「反复错/漏/不检查」，忘带东西不算粗心
+  粗心马虎: /(粗心|马虎|漏做|漏掉|写错|算错|看错|笔误|(不|没|忘(记)?)[^，。；\n]{0,2}检查)/,
+  基础薄弱: /(基础[^，。；\n]{0,4}(薄弱|差)|底子[^，。；\n]{0,3}(薄|差)|跟不上|明显落后|比较弱|较弱|较差|比较差|能力[^，。；\n]{0,4}(弱|差)|(有待|需要|还需)[^，。；\n]{0,3}(加强|提高)|还不太行|不太行|比较(薄|弱))/,
+  // 要「催/督促/依赖/自己不肯想」，只是"需要老师提醒、检查"不算
+  主动性不足: /(催(促)?|督促|不主动|不太主动|不爱动脑|依赖老师|不肯自己|不愿自己|等老师|推一下就动|不太自己(思考|动手)|抵触[^，。；\n]{0,4}(思考|动手|尝试)|要老师[^，。；\n]{0,6}才)/,
+  作业拖延: /(拖延|拖拉|拖沓|磨蹭|拖到|作业[^，。；\n]{0,4}(没|不)(做|写|交))/,
+  畏难情绪: /(畏难|想放弃|放弃|气馁|抵触|抗拒|不敢(试|动手|下笔)|怕难)/,
+  // 忘带笔记本 ≠ 记忆不牢，只认"记不住内容"
+  记忆不牢: /(记不住|记不清|记不牢|没记住|遗忘|学过[^，。；\n]{0,3}就忘|记性(差|不好)|忘记(?!带|拿|做|交|写))/,
+  缺乏自信: /(缺乏自信|不自信|没信心|不敢(说|答|举手|尝试))/,
+  情绪波动: /(情绪[^，。；\n]{0,4}(波动|不稳|低落|不好)|闹情绪|发脾气)/,
+  状态起伏: /(状态[^，。；\n]{0,4}(起伏|不稳)|忽好忽坏)/,
+  瓶颈期: /(瓶颈|停滞|长时间[^，。；\n]{0,6}(没|没有)(进步|突破))/,
+  适应期: /(适应期|不适应|刚(来|转来)|新生)/,
+});
 
-/** 中文表述太散，靠关键词补不齐的常见说法用正则兜住（只放明确的问题描述） */
-const PROBLEM_EVIDENCE_PATTERNS = Object.freeze([
-  /话[^，。；\n]{0,6}(多|吵)/, // 话比较多 / 话还是多
-  /(不太|不很|没有)(专注|认真|主动|自信|耐心|敢)/, // 不太专注 / 没有耐心
-]);
-
-/** 反馈文本里有没有「问题 / 待改进」的依据 */
-export function hasProblemEvidence(text) {
-  if (typeof text !== 'string' || !text) return false;
-  if (PROBLEM_EVIDENCE_PATTERNS.some((pattern) => pattern.test(text))) return true;
-  return PROBLEM_EVIDENCE_HINTS.some((hint) => text.includes(hint));
+/** 这个负面标签在反馈原文里有没有它自己的依据（没有判据的一律不放行） */
+export function hasTagEvidence(tag, text) {
+  const pattern = NEGATIVE_TAG_CRITERIA[tag];
+  if (!pattern) return false;
+  return pattern.test(typeof text === 'string' ? text : '');
 }
 
 /**
- * 剔除没有依据的非正向标签（需关注 / 状态类）。
- * 反馈里完全找不到问题描述时，这些标签就是凭空来的，直接丢掉；
- * 正向标签不受影响。
+ * 剔除没有依据的非正向标签（需关注 / 状态类），逐个标签判：
+ * 该标签自己的判据没命中就丢掉；正向标签不受影响。
  * @param {string[]} tags 已通过词表校验的标签
  * @param {string} feedbackText 参与判断的反馈原文（多条用换行拼接）
  * @returns {{tags: string[], dropped: string[]}}
@@ -116,13 +108,13 @@ export function hasProblemEvidence(text) {
 export function dropUngroundedTags(tags, feedbackText) {
   const list = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string') : [];
   if (!list.length) return { tags: [], dropped: [] };
-  if (hasProblemEvidence(feedbackText)) return { tags: [...list], dropped: [] };
 
   const kept = [];
   const dropped = [];
   for (const tag of list) {
     const category = tagCategoryKey(tag);
-    if (category && NON_POSITIVE_CATEGORIES.has(category)) dropped.push(tag);
+    const nonPositive = Boolean(category && NON_POSITIVE_CATEGORIES.has(category));
+    if (nonPositive && !hasTagEvidence(tag, feedbackText)) dropped.push(tag);
     else kept.push(tag);
   }
   return { tags: kept, dropped };
