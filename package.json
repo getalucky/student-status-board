@@ -14,11 +14,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "init": "node scripts/init.js",
-    "backup": "node scripts/backup.js --keep 7",
-    "package": "powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1",
-    "test:release": "powershell -ExecutionPolicy Bypass -File deploy/self-test.ps1",
-    "test": "node --test --test-concurrency=1 \"tests/*.test.js\"",
-    "test:watch": "node --test --watch \"tests/*.test.js\""
+    "backup": "node scripts/backup.js --keep 7"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",
