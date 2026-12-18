@@ -84,6 +84,18 @@ const visibleTags = computed(() => props.tags.slice(0, props.max))
   border-color: var(--tag-status-border);
 }
 
+.tag-chip--learning {
+  background: var(--tag-learning-bg);
+  color: var(--tag-learning-text);
+  border-color: var(--tag-learning-border);
+}
+
+.tag-chip--social {
+  background: var(--tag-social-bg);
+  color: var(--tag-social-text);
+  border-color: var(--tag-social-border);
+}
+
 .tag-chip--unknown {
   background: var(--tag-neutral-bg);
   color: var(--tag-neutral-text);

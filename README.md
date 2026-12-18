@@ -792,10 +792,11 @@ npm.cmd run build
 
 ### 11.13 反馈全是夸奖，标签却是「记忆不牢」这类负面标签
 
-标签由模型从固定词表里挑，词表里「正向表现 / 需关注 / 状态类」三类混在一起，模型偶尔会照着夸奖内容挑出一个反向标签。现在有两道闸：
+标签由模型从固定词表里挑。词表现在是 **5 类 36 个**（正向表现 10 / 需关注 9 / 学习习惯 5 / 社交与合作 5 / 状态类 7，见 `shared/vocabulary.json` 的 `version: 2`），每个标签都带 `polarity`（正向 / 需关注 / 状态）和自己的判据（`criteria` 正则 + 给模型看的 `evidenceHint`）。判据只有这一份，`server/lib/tags.js` 的 `TAG_CRITERIA` 和 `server/lib/prompts.js` 的判据段落都从它生成，不再两处硬编码。防「夸奖被翻译成负面」有三层：
 
-1. **提示词**（`server/lib/prompts.js`）：词表按类别分组给出，并明确「夸奖类反馈只选正向表现」「记得住 / 能独立完成不能反推成记忆不牢」「每个标签都要有原文依据」。
-2. **落库前校验**（`server/lib/tags.js` 的 `dropUngroundedTags`）：反馈原文里完全找不到问题描述时，「需关注」「状态类」标签一律丢掉，只留正向标签；如果负面标签是唯一结果，则保留旧标签并返回 `reason: UNGROUNDED_TAGS`。被丢掉的标签随响应放在 `ungrounded` 字段里，前端会提示一句。
+1. **提示词**（`server/lib/prompts.js`）：判据段按「标签（正向 / 需关注 / 状态）＝什么情况才选它」列给模型；夸奖类反馈**按 polarity 只选标了「正向」的标签**（不再限定在「正向表现」这一个类别，学习习惯 / 社交与合作里的书写工整、乐于助人这些正向标签同样能选中）；状态类标签只有反馈里明确写出才选；「记得住 / 能独立完成不能反推成记忆不牢」与强度门槛（个别 / 偶尔不算问题）两条保留。
+2. **落库前校验**（`server/lib/tags.js` 的 `dropUngroundedTags`，按 polarity 判）：反馈原文里没命中该标签自己的判据时，`attention`（需关注）/ `status`（状态）标签一律丢掉，`positive`（正向）不设这道闸；如果负面标签是唯一结果，则保留旧标签并返回 `reason: UNGROUNDED_TAGS`。被丢掉的标签随响应放在 `ungrounded` 字段里。
+3. **兜底**（`server/lib/tagging.js` + `PATCH /api/students/:id/tags`）：模型没给出有效标签（`INVALID_TAGS` / `UNGROUNDED_TAGS` / 模型不可用）时，服务端用同一套判据从反馈原文捞 ≤3 个候选放在 `suggestion` 里，前端可一键采纳；也可以手动勾选标签，手动设置的标签 `tags_source` 记为 `manual`，点「刷新标签」重算成功后回到 `auto`。
 
 已经写进库里的旧标签不会自己变，点详情面板的「刷新标签」重算一次即可（数据量小也可以直接改库）。
 

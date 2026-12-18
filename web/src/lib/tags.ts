@@ -1,11 +1,22 @@
 import type { TagCategory, TagMeta } from '@/types'
 import vocabulary from '../../../shared/vocabulary.json'
 
+/** 每个学生最多几个标签：跟词表走（maxPerStudent），前端不改上限 */
+export const MAX_TAGS: number = vocabulary.maxPerStudent
+
+const KNOWN_CATEGORIES: readonly string[] = ['positive', 'attention', 'status', 'learning', 'social']
+
+/** 词表里出现过的类别原样用，没见过的类别 key 落 unknown（TagChips 才有兜底色） */
+function toCategory(key: string): TagCategory {
+  return KNOWN_CATEGORIES.includes(key) ? (key as TagCategory) : 'unknown'
+}
+
+// v2 词表：categories[].tags 是对象数组（label / polarity / criteria / evidenceHint），标签名取 label
 export const TAG_GROUPS: Array<{ category: TagCategory; title: string; tags: string[] }> =
   vocabulary.categories.map((group) => ({
-    category: group.key as TagCategory,
+    category: toCategory(group.key),
     title: group.label,
-    tags: [...group.tags],
+    tags: group.tags.map((tag) => tag.label),
   }))
 
 export const ALL_TAGS: TagMeta[] = TAG_GROUPS.flatMap((group) =>

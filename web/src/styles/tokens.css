@@ -55,7 +55,7 @@
   --color-info-bg: #e8eef6;
   --color-info-border: #cdd9e9;
 
-  /* ---- 标签分类色（三类） ---- */
+  /* ---- 标签分类色（五类 + 未知兜底） ---- */
   --tag-positive-bg: #e4f2e9;
   --tag-positive-text: #1f6242;
   --tag-positive-border: #c8e4d4;
@@ -65,6 +65,12 @@
   --tag-status-bg: #e8eef7;
   --tag-status-text: #2c507d;
   --tag-status-border: #d0dcef;
+  --tag-learning-bg: #ece9f8;
+  --tag-learning-text: #4a3d8f;
+  --tag-learning-border: #d5cfee;
+  --tag-social-bg: #f8e9f0;
+  --tag-social-text: #8a3a63;
+  --tag-social-border: #ebcfdf;
   --tag-neutral-bg: #eef1f1;
   --tag-neutral-text: #4f5d61;
   --tag-neutral-border: #dde3e4;

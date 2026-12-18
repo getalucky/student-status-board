@@ -24,31 +24,37 @@
 | GET | `/api/students/:id` | — | `Student` |
 | POST | `/api/students` | `{name, school?, weekday}` | `201 Student` |
 | PATCH | `/api/students/:id` | `{name?, school?, weekday?, sort?}` | `Student` |
+| PATCH | `/api/students/:id/tags` | `{tags: string[]}` | `Student` |
 | DELETE | `/api/students/:id` | `{confirm:true}` | `{ok:true, deleted:{student,feedbacks,generations}}` |
 
-`Student = {id, name, school:string|null, weekday:1-7, sort:number, tags:string[], tags_at:number|null, created_at, updated_at}`。
+`Student = {id, name, school:string|null, weekday:1-7, sort:number, tags:string[], tags_at:number|null, tags_source:'auto'|'manual', created_at, updated_at}`。
 
 - `weekday` 变更且未带 `sort`：自动追加到目标栏末尾（`max(sort)+1`）。
 - 拖动换栏：`PATCH {weekday, sort}`，`sort` 取目标位置前后两项中点。
 - 删除必须 `confirm:true`（否则 400 `VALIDATION_ERROR`），事务内级联删除该生反馈与生成历史。
+- `PATCH /students/:id/tags` 手动设置标签（模型给不出标签时的兜底）：`tags` 逐项 trim、去重、最多 3 个（超出直接截断）；词表外标签 ⇒ `400 {"error":"VALIDATION_ERROR","message":"标签不在词表内：<标签>","invalid_tags":[...]}`；`tags: []` 表示清空；成功写 `tags_at`、`tags_source='manual'`，返回学生 DTO；学生不存在 `404 NOT_FOUND`，未登录 `401`。
+- `tags_source` 表示标签来源：`auto`＝模型自动算的，`manual`＝老师手动设置的。保存反馈/「刷新标签」重算成功后一律回到 `auto`；删完该生最后一条反馈清空标签时也回到 `auto`。
+- 备份导出带 `tags_source`，导入时可选（缺省 `auto`，只接受 `auto`/`manual`）。
 
 ## 反馈与标签
 
 | 方法 | 路径 | 请求 | 成功响应 |
 |---|---|---|---|
 | GET | `/api/students/:id/feedbacks` | — | `Feedback[]`（happened_at 倒序） |
-| POST | `/api/students/:id/feedbacks` | `{content, happened_at?, base_url?, api_key?, model?}`（凭据可全省略） | `201 {feedback, tags, tags_updated, tags_at?, reason?, message?}` |
-| DELETE | `/api/students/:id/feedbacks/:feedbackId` | `{confirm:true}` | `{ok:true, deleted, remaining, tags_cleared, tags, tags_at}` |
-| POST | `/api/students/:id/tags/refresh` | `{base_url?, api_key?, model?}`（可省略，用服务器配置） | `{tags, tags_updated, tags_at?, reason?}` |
+| POST | `/api/students/:id/feedbacks` | `{content, happened_at?, base_url?, api_key?, model?}`（凭据可全省略） | `201 {feedback, tags, tags_source, tags_updated, tags_at?, reason?, message?, suggestion?}` |
+| DELETE | `/api/students/:id/feedbacks/:feedbackId` | `{confirm:true}` | `{ok:true, deleted, remaining, tags_cleared, tags, tags_at, tags_source}` |
+| POST | `/api/students/:id/tags/refresh` | `{base_url?, api_key?, model?}`（可省略，用服务器配置） | `{tags, tags_source, tags_updated, tags_at?, reason?, suggestion?}` |
 
 - 凭据字段全部可省略：缺省时用服务器已保存的配置（`GET /api/llm/config` 那份）补齐；也可以放 `llm:{}` 或请求头。
 
 - `happened_at`：epoch 毫秒 / 秒级时间戳 / ISO 字符串，缺省为服务器当前时间。
-- 保存反馈后取该生**最近 10 条** + 20 词固定词表请求模型，输出 `{"tags":[...]}`。
-- 校验：词表外丢弃、去重、最多 3 个；全部无效 ⇒ 保留旧标签且 `tags_updated:false`。
-- **标签失败不影响反馈保存**：模型不可用时仍返回 201，`tags_updated:false` + `reason`（`LLM_NOT_CONFIGURED` / `LLM_UPSTREAM` / `INVALID_TAGS` / `NO_FEEDBACKS`）。
-- `/tags/refresh` 是手动重算：上游失败会返回 `502 LLM_UPSTREAM`（不像保存反馈那样降级）。
-- 删除反馈必须 `confirm:true`，否则 `400 CONFIRM_REQUIRED`；记录不存在或不属于该学生返回 `404 NOT_FOUND`。删完该生最后一条反馈时标签一并清空（`tags_cleared:true`、`tags:[]`、`tags_at:null`）。
+- 保存反馈后取该生**最近 10 条** + 36 词固定词表（`shared/vocabulary.json`，v2：5 类 36 个）请求模型，输出 `{"tags":[...]}`；每个标签自己的判据（正则 + evidenceHint）也只在这一份 JSON 里维护。
+- 校验：词表外丢弃、去重、最多 3 个；一次出现 ≥13 个不同词表标签视为复读词表 ⇒ 整批无效（阈值 = `max(10, ⌈36×0.35⌉)`）。
+- 证据闸按 `polarity` 判：`attention`（需关注）/`status`（状态）标签必须在反馈原文命中自己的判据，否则丢弃并随响应放在 `ungrounded`；`positive`（正向）不受此闸。
+- 全部无效 ⇒ 保留旧标签且 `tags_updated:false`，同时返回 `suggestion`（用同一套判据从反馈原文捞出的 ≤3 个候选，已排除现有标签），前端可一键采纳后走 `PATCH /students/:id/tags` 手动落库。
+- **标签失败不影响反馈保存**：模型不可用时仍返回 201，`tags_updated:false` + `reason`（`LLM_NOT_CONFIGURED` / `LLM_UPSTREAM` / `INVALID_TAGS` / `UNGROUNDED_TAGS` / `NO_FEEDBACKS`）；已有反馈时 `LLM_NOT_CONFIGURED` / `LLM_UPSTREAM` 同样带 `suggestion` 兜底。
+- `/tags/refresh` 是手动重算：上游失败会返回 `502 LLM_UPSTREAM`（不像保存反馈那样降级）；重算成功 `tags_source` 回到 `auto`。
+- 删除反馈必须 `confirm:true`，否则 `400 CONFIRM_REQUIRED`；记录不存在或不属于该学生返回 `404 NOT_FOUND`。删完该生最后一条反馈时标签一并清空（`tags_cleared:true`、`tags:[]`、`tags_at:null`、`tags_source:'auto'`）。
 
 ## 生成（SSE）
 
@@ -99,6 +105,7 @@ data: {"error":"LLM_UPSTREAM","message":"..."}
       "sort": 1,
       "tags": ["进步明显", "专注度高"],
       "tags_at": 1795618886723,
+      "tags_source": "auto",
       "created_at": 1795618886723,
       "updated_at": 1795618886723,
       "feedbacks": [{ "content": "作业完成认真", "happened_at": 1795618886723 }],
@@ -109,7 +116,7 @@ data: {"error":"LLM_UPSTREAM","message":"..."}
 ```
 
 - `studentId` 省略 = 全体导出；指定单个学生时学生不存在返回 `404 NOT_FOUND`，`studentId` 不是正整数返回 `400 VALIDATION_ERROR`。
-- 导出只含业务数据，**绝不包含 `api_key`、`app_settings` 或任何模型设置**；每个学生的 `generations` 最多导出最近 5 条，`feedbacks` 按时间从早到晚。
+- 导出只含业务数据，**绝不包含 `api_key`、`app_settings` 或任何模型设置**；每个学生的 `generations` 最多导出最近 5 条，`feedbacks` 按时间从早到晚。`tags_source` 可选：缺省按 `auto` 处理，只接受 `auto` / `manual`，其它值返回 `400 INVALID_BACKUP`。
 - 导入 `conflict:"new"`：同名同校也新建一条学生（`sort` 追加到目标星期末尾）；`conflict` 不是 `new`/`overwrite` 返回 `400 VALIDATION_ERROR`。
 - 导入 `conflict:"overwrite"`：按「姓名 + 学校」匹配并覆盖该学生，同时替换其反馈与生成历史；必须带 `confirm_overwrite:true`，否则 `400 CONFIRM_REQUIRED`。
 - `decisions` 用于逐条选择：`index` 是备份里 `students[]` 的下标，`action` 为 `new`/`overwrite`；给了 `decisions` 的条目按它走，没给的按 `conflict`（默认 `new`）。只要有任一条最终会覆盖，就必须 `confirm_overwrite:true`。`index` 越界或重复返回 `400 VALIDATION_ERROR`。

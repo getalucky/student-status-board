@@ -29,6 +29,7 @@ export function normalizeStudent(raw: unknown): Student {
     sort: Number.isFinite(Number(record.sort)) ? Number(record.sort) : 0,
     tags: normalizeTags(record.tags ?? record.tags_json),
     tags_at: record.tags_at == null ? null : Number(record.tags_at),
+    tags_source: record.tags_source === 'manual' ? 'manual' : 'auto',
     created_at: Number(record.created_at) || 0,
     updated_at: Number(record.updated_at) || 0,
   }

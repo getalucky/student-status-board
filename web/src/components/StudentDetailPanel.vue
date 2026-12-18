@@ -27,19 +27,37 @@
         <div class="summary-row">
           <div class="summary-label" id="tag-section-title">表现标签</div>
           <div class="summary-tags">
-            <TagChips :tags="current.tags" size="md" empty-text="暂无标签" />
+            <TagChips :tags="current.tags" size="md" empty-text="暂无标签 · 可手动设置" />
+            <span v-if="current.tags_source === 'manual' && current.tags.length" class="tag-source"
+              >手动设置</span
+            >
           </div>
+          <div class="summary-actions">
+            <el-button text class="set-tags" :icon="EditPen" @click="openTagDialog"
+              >设置标签</el-button
+            >
+            <el-button
+              text
+              class="refresh-tags"
+              :icon="Refresh"
+              :loading="refreshingTags"
+              title="按最新反馈重新计算标签"
+              @click="refreshTags"
+              >刷新标签</el-button
+            >
+          </div>
+        </div>
+        <p v-if="visibleSuggestions.length" class="tag-suggestion">
+          <span class="tag-suggestion-text">候选标签：{{ visibleSuggestions.join('、') }}</span>
           <el-button
             text
-            class="refresh-tags"
-            :icon="Refresh"
-            :loading="refreshingTags"
-            :disabled="feedbacks.length === 0"
-            :title="feedbacks.length === 0 ? '暂无反馈，先添加反馈再刷新标签' : '刷新标签'"
-            @click="refreshTags"
-            >刷新标签</el-button
+            size="small"
+            class="adopt-suggestion"
+            :loading="adoptingSuggestions"
+            @click="adoptSuggestions"
+            >一键采纳</el-button
           >
-        </div>
+        </p>
         <p v-if="current.tags_at" class="tag-updated">更新于 {{ formatDateTime(current.tags_at) }}</p>
         <p v-else class="tag-updated">录入反馈后，系统会从固定词表中自动更新标签</p>
       </section>
@@ -73,7 +91,19 @@
 
           <div class="section-head">
             <span>历史反馈</span>
-            <span class="section-count">{{ feedbacks.length }} 条</span>
+            <span class="section-tools">
+              <span class="section-count">{{ feedbacks.length }} 条</span>
+              <el-button
+                v-if="feedbacks.length > COLLAPSED_COUNT"
+                text
+                size="small"
+                class="feedback-toggle"
+                :aria-expanded="feedbacksExpanded"
+                aria-controls="feedback-timeline"
+                @click="feedbacksExpanded = !feedbacksExpanded"
+                >{{ feedbacksExpanded ? '收起' : `展开全部（${feedbacks.length}）` }}</el-button
+              >
+            </span>
           </div>
 
           <div v-if="loadingFeedbacks" class="detail-loading">
@@ -83,8 +113,13 @@
             <span class="empty-state__title">还没有反馈记录</span>
             <span class="empty-state__hint">每次课后记一条，生成家长反馈时就能直接用</span>
           </div>
-          <ol v-else class="feedback-timeline">
-            <li v-for="item in feedbacks" :key="item.id" class="timeline-item">
+          <ol
+            v-else
+            id="feedback-timeline"
+            class="feedback-timeline"
+            :class="{ 'is-expanded': feedbacksExpanded }"
+          >
+            <li v-for="item in visibleFeedbacks" :key="item.id" class="timeline-item">
               <span class="timeline-dot" aria-hidden="true" />
               <div class="timeline-card">
                 <div class="timeline-head">
@@ -100,7 +135,18 @@
                     >删除</el-button
                   >
                 </div>
-                <p class="timeline-content">{{ item.content }}</p>
+                <p
+                  class="timeline-content"
+                  :class="{ 'is-clamped': needsClamp(item.content) && !isFeedbackExpanded(item.id) }"
+                >{{ item.content }}</p>
+                <button
+                  v-if="needsClamp(item.content)"
+                  type="button"
+                  class="feedback-more"
+                  :aria-expanded="isFeedbackExpanded(item.id)"
+                  @click="toggleFeedback(item.id)"
+                  >{{ isFeedbackExpanded(item.id) ? '收起' : '展开全文' }}</button
+                >
               </div>
             </li>
           </ol>
@@ -136,9 +182,20 @@
             />
           </section>
 
-          <section class="output-card">
+          <section ref="outputCardRef" class="output-card" :class="{ 'is-collapsed': outputHidden }">
             <div class="output-head">
-              <span>生成结果</span>
+              <button
+                type="button"
+                class="output-toggle"
+                :disabled="generating"
+                :aria-expanded="!outputHidden"
+                aria-controls="output-body"
+                @click="toggleOutput"
+              >
+                <ChevronDown class="output-chevron" :class="{ 'is-collapsed': outputHidden }" />
+                <span class="output-title">生成结果</span>
+                <span v-if="outputHidden" class="output-sub">已折叠 · 点击展开</span>
+              </button>
               <div class="output-actions">
                 <el-button v-if="generating" text type="danger" @click="stopGenerate">停止</el-button>
                 <el-button
@@ -149,55 +206,99 @@
                 >
               </div>
             </div>
-            <div v-if="noRecords" class="no-records">
-              <el-icon class="no-records-icon"><Warning /></el-icon>
-              <p class="no-records-title">本周无记录，建议调整参考时间范围</p>
-              <p class="no-records-hint">把周数调大一些，或先补充这周的反馈再生成。</p>
-            </div>
-            <div v-else-if="errorText" class="generate-error">{{ errorText }}</div>
-            <pre v-else-if="output" class="output-text">{{ output }}<span v-if="generating" class="stream-caret" /></pre>
-            <div v-else class="output-placeholder">
-              选择参考范围后点「生成反馈」，内容会在这里逐字出现
+            <div v-show="!outputHidden" id="output-body" class="output-body">
+              <div v-if="noRecords" class="no-records">
+                <el-icon class="no-records-icon"><Warning /></el-icon>
+                <p class="no-records-title">本周无记录，建议调整参考时间范围</p>
+                <p class="no-records-hint">把周数调大一些，或先补充这周的反馈再生成。</p>
+              </div>
+              <div v-else-if="errorText" class="generate-error">{{ errorText }}</div>
+              <pre v-else-if="generating" ref="streamRef" class="output-text">{{ output }}<span class="stream-caret" /></pre>
+              <CollapsibleText
+                v-else-if="output"
+                class="output-result"
+                :text="output"
+                :collapsed-lines="8"
+              />
+              <div v-else class="output-placeholder">
+                选择参考范围后点「生成反馈」，内容会在这里逐字出现
+              </div>
             </div>
           </section>
 
           <div class="section-head">
-            <span>最近生成</span>
-            <span class="section-count">最多保留 5 条</span>
+            <button
+              type="button"
+              class="generations-toggle"
+              :aria-expanded="!generationsCollapsed"
+              aria-controls="generations-body"
+              @click="toggleGenerations"
+            >
+              <ChevronDown class="generations-chevron" :class="{ 'is-collapsed': generationsCollapsed }" />
+              <span>最近生成</span>
+            </button>
+            <span class="section-count"
+              >{{ generations.length }} 条<template v-if="!generationsCollapsed"> · 最多保留 5 条</template></span
+            >
           </div>
-          <div v-if="loadingGenerations" class="detail-loading">
-            <el-skeleton :rows="2" animated />
-          </div>
-          <div v-else-if="!generations.length" class="empty-state">
-            <span class="empty-state__title">暂无生成记录</span>
-            <span class="empty-state__hint">生成后的反馈会自动保存在这里</span>
-          </div>
-          <ul v-else class="generation-list">
-            <li v-for="item in generations" :key="item.id" class="generation-item">
-              <div class="generation-meta">
-                <span>{{ formatDateTime(item.created_at) }}</span>
-                <span class="generation-weeks">近 {{ item.weeks }} 周</span>
-                <el-button
-                  text
-                  :icon="CopyDocument"
-                  class="history-copy"
-                  @click.stop="copyText(item.content)"
-                  >复制</el-button
+          <div v-show="!generationsCollapsed" id="generations-body" class="generations-body">
+            <div v-if="loadingGenerations" class="detail-loading">
+              <el-skeleton :rows="2" animated />
+            </div>
+            <div v-else-if="!generations.length" class="empty-state">
+              <span class="empty-state__title">暂无生成记录</span>
+              <span class="empty-state__hint">生成后的反馈会自动保存在这里</span>
+            </div>
+            <ul v-else class="generation-list">
+              <li
+                v-for="item in generations"
+                :key="item.id"
+                class="generation-item"
+                :class="{ 'is-expanded': isGenerationExpanded(item.id) }"
+              >
+                <div class="generation-meta">
+                  <button
+                    type="button"
+                    class="generation-trigger"
+                    :aria-expanded="isGenerationExpanded(item.id)"
+                    :aria-controls="`generation-body-${item.id}`"
+                    @click="toggleGeneration(item.id)"
+                  >
+                    <ChevronDown
+                      class="generation-chevron"
+                      :class="{ 'is-collapsed': !isGenerationExpanded(item.id) }"
+                    />
+                    <span class="generation-time">{{ formatDateTime(item.created_at) }}</span>
+                    <span class="generation-weeks">近 {{ item.weeks }} 周</span>
+                  </button>
+                  <el-button
+                    text
+                    :icon="mobile ? undefined : CopyDocument"
+                    class="history-copy"
+                    @click.stop="copyText(item.content)"
+                    >复制</el-button
+                  >
+                  <el-button
+                    text
+                    :icon="mobile ? undefined : Delete"
+                    class="history-delete"
+                    :loading="deletingGenerationId === item.id"
+                    aria-label="删除这条生成记录"
+                    title="删除这条生成记录"
+                    @click.stop="deleteGeneration(item)"
+                    >删除</el-button
+                  >
+                </div>
+                <p
+                  :id="`generation-body-${item.id}`"
+                  class="generation-content"
+                  :class="{ 'is-summary': !isGenerationExpanded(item.id) }"
+                  @click="toggleGeneration(item.id)"
+                  >{{ isGenerationExpanded(item.id) ? item.content : firstLineSummary(item.content) }}</p
                 >
-                <el-button
-                  text
-                  :icon="Delete"
-                  class="history-delete"
-                  :loading="deletingGenerationId === item.id"
-                  aria-label="删除这条生成记录"
-                  title="删除这条生成记录"
-                  @click.stop="deleteGeneration(item)"
-                  >删除</el-button
-                >
-              </div>
-              <p class="generation-content">{{ item.content }}</p>
-            </li>
-          </ul>
+              </li>
+            </ul>
+          </div>
         </el-tab-pane>
       </el-tabs>
 
@@ -210,12 +311,54 @@
       </footer>
     </div>
 
+    <el-dialog
+      v-model="tagDialogVisible"
+      title="设置标签"
+      width="460px"
+      align-center
+      class="tag-dialog"
+      :close-on-click-modal="!savingTags"
+      :close-on-press-escape="!savingTags"
+    >
+      <p class="tag-dialog-hint">
+        从词表里勾选，最多 {{ MAX_TAGS }} 个（已选 {{ draftTags.length }} / {{ MAX_TAGS }}）。保存后标签来源记为「手动设置」；之后点「刷新标签」会按最新反馈重算并覆盖。
+      </p>
+      <div v-for="group in TAG_GROUPS" :key="group.category" class="tag-group">
+        <div class="tag-group-title">{{ group.title }}</div>
+        <el-checkbox-group v-model="draftTags" :max="MAX_TAGS">
+          <el-checkbox
+            v-for="label in group.tags"
+            :key="label"
+            :value="label"
+            :disabled="draftTags.length >= MAX_TAGS && !draftTags.includes(label)"
+            >{{ label }}</el-checkbox
+          >
+        </el-checkbox-group>
+      </div>
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button :disabled="savingTags" @click="tagDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="savingTags" @click="saveTags">保存</el-button>
+        </div>
+      </template>
+    </el-dialog>
+
     <StudentFormDialog v-model="editVisible" :student="current" @saved="onSaved" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  defineComponent,
+  h,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+  type Ref,
+} from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowLeft,
@@ -228,16 +371,45 @@ import {
   Refresh,
   Warning,
 } from '@element-plus/icons-vue'
+import CollapsibleText from '@/components/CollapsibleText.vue'
 import TagChips from '@/components/TagChips.vue'
 import StudentFormDialog from '@/components/StudentFormDialog.vue'
 import { api, errorMessage, ApiError } from '@/lib/api'
 import { downloadBackup } from '@/lib/backup'
+import {
+  COLLAPSED_COUNT,
+  COLLAPSE_STORAGE_KEY,
+  firstLineSummary,
+  needsClamp,
+  visibleFeedbacks as pickVisibleFeedbacks,
+} from '@/lib/detail-collapse'
 import { formatDateTime } from '@/lib/format'
 import { streamGenerate } from '@/lib/sse'
-import { weekdayLabel } from '@/lib/tags'
+import { ALL_TAGS, MAX_TAGS, TAG_GROUPS, weekdayLabel } from '@/lib/tags'
 import { useLlmSettingsStore } from '@/stores/llm'
-import { useStudentsStore } from '@/stores/students'
+import { normalizeStudent, useStudentsStore } from '@/stores/students'
 import type { Feedback, Generation, Student } from '@/types'
+
+/** Element Plus 图标库里没有 ChevronDown，补一个本地小图标：描边跟随 currentColor */
+const ChevronDown = defineComponent({
+  name: 'ChevronDown',
+  setup() {
+    return () =>
+      h(
+        'svg',
+        {
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': 2,
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'aria-hidden': 'true',
+        },
+        [h('path', { d: 'M6 9l6 6 6-6' })],
+      )
+  },
+})
 
 const props = withDefaults(
   defineProps<{
@@ -259,6 +431,18 @@ const current = computed(() => store.findById(props.student.id) ?? props.student
 const activeTab = ref<'feedback' | 'generate'>('feedback')
 const editVisible = ref(false)
 
+// ---------- 手动标签 / 候选采纳 ----------
+const tagDialogVisible = ref(false)
+const draftTags = ref<string[]>([])
+const savingTags = ref(false)
+const adoptingSuggestions = ref(false)
+const suggestions = ref<string[]>([])
+
+/** 候选里去掉学生已经有的标签；全被去掉就不显示候选行 */
+const visibleSuggestions = computed(() =>
+  suggestions.value.filter((tag) => !current.value.tags.includes(tag)),
+)
+
 const feedbacks = ref<Feedback[]>([])
 const loadingFeedbacks = ref(false)
 const feedbackContent = ref('')
@@ -276,6 +460,99 @@ const output = ref('')
 const errorText = ref('')
 const noRecords = ref(false)
 let controller: AbortController | null = null
+
+// ---------- 折叠状态（纯本地，展开 / 收起都不发请求） ----------
+const feedbacksExpanded = ref(false)
+const expandedIds = ref<Set<number>>(new Set())
+const expandedGenerationIds = ref<Set<number>>(new Set())
+
+function loadCollapsePrefs(): { outputCollapsed: boolean; generationsCollapsed: boolean } {
+  const defaults = { outputCollapsed: false, generationsCollapsed: true }
+  try {
+    const raw = window.localStorage.getItem(COLLAPSE_STORAGE_KEY)
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    return {
+      outputCollapsed:
+        typeof parsed.outputCollapsed === 'boolean'
+          ? parsed.outputCollapsed
+          : defaults.outputCollapsed,
+      generationsCollapsed:
+        typeof parsed.generationsCollapsed === 'boolean'
+          ? parsed.generationsCollapsed
+          : defaults.generationsCollapsed,
+    }
+  } catch {
+    return defaults
+  }
+}
+
+const collapsePrefs = loadCollapsePrefs()
+const outputCollapsed = ref(collapsePrefs.outputCollapsed)
+const generationsCollapsed = ref(collapsePrefs.generationsCollapsed)
+// 生成中强制展开（折叠开关同时禁用）
+const outputHidden = computed(() => outputCollapsed.value && !generating.value)
+const outputCardRef = ref<HTMLElement | null>(null)
+const streamRef = ref<HTMLElement | null>(null)
+
+// 只有两个整块折叠态进 localStorage；单条展开态不持久化
+watch([outputCollapsed, generationsCollapsed], ([output, generations]) => {
+  try {
+    window.localStorage.setItem(
+      COLLAPSE_STORAGE_KEY,
+      JSON.stringify({ outputCollapsed: output, generationsCollapsed: generations }),
+    )
+  } catch {
+    // 存不了（隐私模式 / 配额满）就算了，本次会话内仍然生效
+  }
+})
+
+const visibleFeedbacks = computed(() =>
+  pickVisibleFeedbacks(feedbacks.value, feedbacksExpanded.value),
+)
+
+function toggleOutput() {
+  if (generating.value) return
+  outputCollapsed.value = !outputCollapsed.value
+}
+
+function toggleGenerations() {
+  generationsCollapsed.value = !generationsCollapsed.value
+}
+
+function toggleId(setRef: Ref<Set<number>>, id: number) {
+  const next = new Set(setRef.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  setRef.value = next
+}
+
+function toggleFeedback(id: number) {
+  toggleId(expandedIds, id)
+}
+
+function toggleGeneration(id: number) {
+  toggleId(expandedGenerationIds, id)
+}
+
+function isFeedbackExpanded(id: number) {
+  return expandedIds.value.has(id)
+}
+
+function isGenerationExpanded(id: number) {
+  return expandedGenerationIds.value.has(id)
+}
+
+// 流式过程中不做 clamp：原始 pre 自动滚到最新一行
+watch(
+  output,
+  () => {
+    if (!generating.value) return
+    const element = streamRef.value
+    if (element) element.scrollTop = element.scrollHeight
+  },
+  { flush: 'post' },
+)
 
 function extractArray(payload: unknown, keys: string[]): unknown[] {
   if (Array.isArray(payload)) return payload
@@ -341,6 +618,68 @@ async function loadGenerations() {
   }
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+function studentFromPayload(payload: unknown): Student | null {
+  if (!payload || typeof payload !== 'object') return null
+  const record = payload as Record<string, unknown>
+  const raw = record.student && typeof record.student === 'object' ? record.student : record
+  const student = normalizeStudent(raw)
+  return student.id > 0 ? student : null
+}
+
+/** 手动设标签与采纳候选都走 PATCH /students/:id/tags，用返回的 DTO 更新 store（看板与详情即时更新） */
+async function patchTags(tags: string[]): Promise<Student | null> {
+  const data = await api.patch<unknown>(`/students/${props.student.id}/tags`, { tags })
+  const student = studentFromPayload(data)
+  if (student) store.mergeLocal(student)
+  else await store.fetchAll()
+  return student ?? store.findById(props.student.id) ?? null
+}
+
+function openTagDialog() {
+  const known = new Set(ALL_TAGS.map((meta) => meta.label))
+  draftTags.value = current.value.tags.filter((tag) => known.has(tag))
+  tagDialogVisible.value = true
+}
+
+async function saveTags() {
+  if (savingTags.value) return
+  savingTags.value = true
+  try {
+    const student = await patchTags([...draftTags.value])
+    suggestions.value = []
+    tagDialogVisible.value = false
+    ElMessage.success(student?.tags.length ? '标签已保存（手动设置）' : '标签已清空')
+  } catch (error) {
+    ElMessage.error(`标签保存失败：${errorMessage(error)}`)
+  } finally {
+    savingTags.value = false
+  }
+}
+
+async function adoptSuggestions() {
+  if (adoptingSuggestions.value) return
+  const before = new Set(current.value.tags)
+  const merged = [...current.value.tags, ...visibleSuggestions.value]
+  const next = merged.slice(0, MAX_TAGS)
+  const skipped = merged.length - next.length
+  adoptingSuggestions.value = true
+  try {
+    const student = await patchTags(next)
+    suggestions.value = []
+    const adopted = (student?.tags ?? next).filter((tag) => !before.has(tag))
+    if (adopted.length) ElMessage.success(`已采纳候选标签：${adopted.join('、')}`)
+    if (skipped > 0) ElMessage.warning(`标签最多 ${MAX_TAGS} 个，还有 ${skipped} 个候选没采纳`)
+  } catch (error) {
+    ElMessage.error(`采纳候选失败：${errorMessage(error)}`)
+  } finally {
+    adoptingSuggestions.value = false
+  }
+}
+
 async function submitFeedback() {
   const content = feedbackContent.value.trim()
   if (!content || submittingFeedback.value) return
@@ -354,9 +693,7 @@ async function submitFeedback() {
     feedbackContent.value = ''
     ElMessage.success('反馈已保存')
     await Promise.all([loadFeedbacks(), store.fetchAll()])
-    const ungrounded = Array.isArray(response?.ungrounded)
-      ? response.ungrounded.filter((item): item is string => typeof item === 'string')
-      : []
+    const ungrounded = stringList(response?.ungrounded)
     if (ungrounded.length) {
       ElMessage.warning(`反馈里没有对应描述，已丢弃标签：${ungrounded.join('、')}`)
     }
@@ -373,6 +710,8 @@ async function submitFeedback() {
           : '反馈已保存，但标签更新失败，可点「刷新标签」重试',
       )
     }
+    // 模型没给出有效标签时，服务端会捞一批候选；标签更新成功就清掉旧候选
+    suggestions.value = response?.tags_updated === true ? [] : stringList(response?.suggestion)
   } catch (error) {
     ElMessage.error(`反馈保存失败：${errorMessage(error)}`)
   } finally {
@@ -418,15 +757,16 @@ async function deleteFeedback(item: Feedback) {
 }
 
 async function refreshTags() {
+  if (refreshingTags.value) return
   if (feedbacks.value.length === 0) {
     ElMessage.warning('该学生还没有反馈记录，先添加反馈再刷新标签')
     return
   }
-  if (refreshingTags.value) return
   if (!llm.configured) {
     ElMessage.warning('请先在设置页配置大模型 API')
     return
   }
+  const hadManual = current.value.tags_source === 'manual'
   refreshingTags.value = true
   try {
     const response = await api.post<Record<string, unknown>>(
@@ -434,30 +774,31 @@ async function refreshTags() {
       { ...llm.credentialPayload() },
       { headers: llm.headers() },
     )
-    const tags = Array.isArray(response?.tags)
-      ? response.tags.filter((item): item is string => typeof item === 'string')
-      : []
-    const ungrounded = Array.isArray(response?.ungrounded)
-      ? response.ungrounded.filter((item): item is string => typeof item === 'string')
-      : []
+    const tags = stringList(response?.tags)
+    const ungrounded = stringList(response?.ungrounded)
+    // 先按响应就地更新（详情与看板即时变），最后再整体拉一次对齐
+    const patch: Partial<Student> = {
+      tags,
+      tags_source: response?.tags_source === 'manual' ? 'manual' : 'auto',
+    }
+    if (typeof response?.tags_at === 'number') patch.tags_at = response.tags_at
+    store.patchLocal(props.student.id, patch)
+
     if (response?.tags_updated === true) {
-      store.patchLocal(props.student.id, { tags, tags_at: Date.now() })
-      ElMessage.success('标签已刷新')
+      ElMessage.success(hadManual ? '标签已刷新，已按最新反馈重算' : '标签已刷新')
     } else if (response?.tags_updated === false) {
       const reason =
         typeof response.message === 'string' && response.message
           ? response.message
           : '没有生成新的有效标签，已保留原有标签'
       ElMessage.warning(reason)
-    } else if (tags.length) {
-      store.patchLocal(props.student.id, { tags })
-      ElMessage.success('标签已刷新')
     } else {
       ElMessage.success('标签已刷新')
     }
     if (ungrounded.length) {
       ElMessage.warning(`反馈里没有对应描述，已丢弃标签：${ungrounded.join('、')}`)
     }
+    suggestions.value = response?.tags_updated === true ? [] : stringList(response?.suggestion)
     await store.fetchAll()
   } catch (error) {
     ElMessage.error(`标签刷新失败：${errorMessage(error)}`)
@@ -480,6 +821,7 @@ async function startGenerate() {
   output.value = ''
   errorText.value = ''
   noRecords.value = false
+  outputCollapsed.value = false
   generating.value = true
   controller = new AbortController()
   let doneReceived = false
@@ -519,6 +861,10 @@ async function startGenerate() {
       errorText.value = '生成结果为空，请调整范围后重试'
     }
     void loadGenerations()
+    // 流式结束后把生成区带回视野一次（结果已从流式 pre 切成折叠组件）
+    void nextTick(() => {
+      outputCardRef.value?.scrollIntoView({ block: 'nearest' })
+    })
   }
 }
 
@@ -627,7 +973,15 @@ function loadAll() {
 onMounted(loadAll)
 watch(
   () => props.student.id,
-  () => loadAll(),
+  () => {
+    // 换学生：区块折叠与单条展开全部复位，候选与标签弹层也清掉
+    feedbacksExpanded.value = false
+    expandedIds.value = new Set()
+    expandedGenerationIds.value = new Set()
+    suggestions.value = []
+    tagDialogVisible.value = false
+    loadAll()
+  },
 )
 
 onBeforeUnmount(() => {
@@ -721,6 +1075,8 @@ onBeforeUnmount(() => {
 .summary-row {
   display: flex;
   align-items: flex-start;
+  /* 窄抽屉（≤900px 时 92vw）放不下「设置标签 + 刷新标签」时，让按钮整体换到下一行 */
+  flex-wrap: wrap;
   gap: var(--space-4);
 }
 
@@ -739,8 +1095,49 @@ onBeforeUnmount(() => {
   padding-top: 2px;
 }
 
-.refresh-tags {
+.summary-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
   flex-shrink: 0;
+  max-width: 100%;
+}
+
+.set-tags,
+.refresh-tags {
+  color: var(--color-primary-700);
+}
+
+.tag-source {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+  vertical-align: middle;
+}
+
+.tag-suggestion {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-left: 80px;
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.tag-suggestion .adopt-suggestion {
+  min-height: 28px;
+  padding: 0 4px;
+  font-size: var(--text-xs);
+  font-weight: 500;
   color: var(--color-primary-700);
 }
 
@@ -794,18 +1191,35 @@ onBeforeUnmount(() => {
 
 .section-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   margin: var(--space-6) 0 var(--space-3);
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--color-text);
 }
 
+.section-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .section-count {
   font-weight: 400;
   font-size: var(--text-xs);
   color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.section-head .feedback-toggle {
+  min-height: 28px;
+  padding: 0 4px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--color-primary-700);
 }
 
 .detail-loading {
@@ -887,6 +1301,39 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
+/* 展开后限高内滚；overscroll-behavior 防止滚到外层 */
+.feedback-timeline.is-expanded {
+  max-height: 60vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: var(--space-2);
+}
+
+/* 单条长文：4 行 clamp + max-height 双保险 */
+.timeline-content.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+  max-height: calc(4 * var(--leading-relaxed) * 1em);
+}
+
+.feedback-more {
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-primary-700);
+  cursor: pointer;
+}
+
+.feedback-more:hover {
+  color: var(--color-primary-900);
+}
+
 .generate-config {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
@@ -937,6 +1384,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
   background: var(--color-surface-soft);
   border-bottom: 1px solid var(--color-border);
@@ -944,12 +1392,65 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
+.output-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: -6px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.output-toggle:disabled {
+  cursor: not-allowed;
+}
+
+.output-title {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.output-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--color-text-tertiary);
+}
+
+.output-chevron,
+.generations-chevron,
+.generation-chevron {
+  display: block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  transition: transform 0.18s ease;
+}
+
+/* 折叠态：箭头转到朝右 */
+.output-chevron.is-collapsed,
+.generations-chevron.is-collapsed,
+.generation-chevron.is-collapsed {
+  transform: rotate(-90deg);
+}
+
 .output-actions {
   display: flex;
   align-items: center;
   gap: var(--space-1);
+  flex-shrink: 0;
 }
 
+/* 流式中的原始 pre：不做 clamp，自动滚到底 */
 .output-text {
   margin: 0;
   padding: var(--space-4);
@@ -962,6 +1463,20 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--color-text);
+}
+
+/* 流式结束后的折叠组件：默认 8 行，展开后 70vh 内滚 */
+.output-result {
+  padding: var(--space-4);
+  font-size: var(--text-base);
+  line-height: var(--leading-relaxed);
+  color: var(--color-text);
+}
+
+.output-body :deep(.collapsible-text.is-expanded .collapsible-text__body) {
+  max-height: 70vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .output-placeholder {
@@ -1031,6 +1546,21 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
+.generations-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: -6px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
 .generation-list {
   display: flex;
   flex-direction: column;
@@ -1052,21 +1582,50 @@ onBeforeUnmount(() => {
   color: var(--color-text-tertiary);
 }
 
+/* 条目头部：点它展开 / 收起全文 */
+.generation-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.generation-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .generation-weeks {
+  flex-shrink: 0;
   padding: 0 8px;
   border-radius: var(--radius-pill);
   background: var(--color-primary-50);
   color: var(--color-primary-700);
 }
 
-.history-copy {
-  margin-left: auto;
+.generation-meta .history-copy,
+.generation-meta .history-delete {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 4px 6px;
+  font-size: var(--text-xs);
 }
 
 .history-delete {
   color: var(--color-danger);
 }
 
+/* 展开态：完整内容，不 clamp 不限高 */
 .generation-content {
   margin-top: 4px;
   font-size: var(--text-sm);
@@ -1074,11 +1633,14 @@ onBeforeUnmount(() => {
   color: var(--color-text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 120px;
+}
+
+/* 折叠态：只留一行首行摘要 */
+.generation-content.is-summary {
+  white-space: nowrap;
   overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
 .detail-danger {
@@ -1094,6 +1656,30 @@ onBeforeUnmount(() => {
 .danger-hint {
   font-size: var(--text-xs);
   color: var(--color-text-tertiary);
+}
+
+/* 设置标签弹层 */
+.tag-dialog-hint {
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  color: var(--color-text-tertiary);
+}
+
+.tag-group {
+  margin-top: var(--space-3);
+}
+
+.tag-group-title {
+  margin-bottom: 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
 }
 
 /* 手机整页 */
@@ -1126,7 +1712,13 @@ onBeforeUnmount(() => {
   padding-top: 0;
 }
 
-.detail-panel.is-mobile .tag-updated {
+/* 手机整页：两个按钮独占一行，标签行留给标签和「手动设置」小标 */
+.detail-panel.is-mobile .summary-actions {
+  width: 100%;
+}
+
+.detail-panel.is-mobile .tag-updated,
+.detail-panel.is-mobile .tag-suggestion {
   padding-left: 0;
 }
 
@@ -1156,5 +1748,12 @@ onBeforeUnmount(() => {
   .compose-hint {
     text-align: right;
   }
+}
+</style>
+
+<style>
+/* el-dialog 的根节点拿不到本组件的 scoped 属性，单独放一份 */
+.tag-dialog {
+  max-width: calc(100vw - 32px);
 }
 </style>

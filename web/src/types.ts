@@ -8,6 +8,8 @@ export interface Student {
   sort: number
   tags: string[]
   tags_at: number | null
+  /** 标签来源：auto＝模型按反馈自动算的，manual＝手动设置 / 采纳候选 */
+  tags_source: 'auto' | 'manual'
   created_at: number
   updated_at: number
 }
@@ -39,7 +41,7 @@ export interface LlmModel {
   label?: string
 }
 
-export type TagCategory = 'positive' | 'attention' | 'status' | 'unknown'
+export type TagCategory = 'positive' | 'attention' | 'status' | 'learning' | 'social' | 'unknown'
 
 export interface TagMeta {
   label: string
