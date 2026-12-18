@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTestApp, resetData } from './helpers/harness.js';
 import { startMockLlm } from './helpers/mock-llm.js';
-import { VOCABULARY } from '../server/lib/tags.js';
+import { VOCABULARY, tagPolarity } from '../server/lib/tags.js';
 
 let ctx;
 let mock;
@@ -402,4 +402,132 @@ test('删除反馈：只允许删本学生的记录，跨学生 404', async () =
   assert.equal(ok.statusCode, 200);
   assert.equal(ok.json().deleted, 1);
   assert.equal(ok.json().remaining, 0);
+});
+
+// ---------------- 空结果兜底：suggestion / tags_source ----------------
+
+test('夸奖型反馈连续刷新 3 次：每次都拿到至少 1 个正向标签', async () => {
+  await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content:
+      '能够记得以前课堂上学习的搭建内容，带到下一节课使用，而且较快理解程序，能够独立编写、调试',
+    happened_at: Date.parse('2026-11-20T10:00:00+08:00'),
+  });
+  mock.state.tagReply = '{"tags":["理解力强","思维活跃"]}';
+
+  for (let i = 0; i < 3; i += 1) {
+    const res = await ctx.client.call('POST', `/api/students/${student.id}/tags/refresh`, llmBody());
+    assert.equal(res.statusCode, 200);
+    const body = res.json();
+    assert.equal(body.tags_updated, true, `第 ${i + 1} 次刷新应该成功`);
+    assert.ok(body.tags.length >= 1, '至少要拿到 1 个标签');
+    assert.ok(
+      body.tags.every((tag) => tagPolarity(tag) === 'positive'),
+      '夸奖型反馈只应给正向标签',
+    );
+    assert.equal(body.tags_source, 'auto');
+  }
+});
+
+test('INVALID_TAGS：保留旧标签，返回 suggestion（≤3、排除现有标签）', async () => {
+  mock.state.tagReply = '{"tags":["专注度高"]}';
+  const first = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '上周上课很专注，作业也认真完成',
+    happened_at: Date.parse('2026-11-20T10:00:00+08:00'),
+    ...llmBody(),
+  });
+  assert.deepEqual(first.json().tags, ['专注度高']);
+  const oldTags = first.json().tags;
+
+  mock.state.tagReply = '{"tags":["完全不存在的标签"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/tags/refresh`, llmBody());
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.tags_updated, false);
+  assert.equal(body.reason, 'INVALID_TAGS');
+  assert.deepEqual(body.tags, oldTags, '旧标签必须保留');
+  assert.ok(Array.isArray(body.suggestion), '应返回候选兜底');
+  assert.ok(body.suggestion.length >= 1 && body.suggestion.length <= 3);
+  assert.equal(body.suggestion.includes('专注度高'), false, '候选要排除现有标签');
+  assert.deepEqual(body.suggestion, ['作业认真']);
+  assert.equal(body.tags_source, 'auto');
+});
+
+test('UNGROUNDED_TAGS：返回 ungrounded + suggestion，旧标签保留', async () => {
+  mock.state.tagReply = '{"tags":["专注度高"]}';
+  await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '上课很专注',
+    ...llmBody(),
+  });
+
+  mock.state.tagReply = '{"tags":["记忆不牢","缺乏自信"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '今天搭建完成得又快又好，还主动帮助同学，书写也很工整',
+    ...llmBody(),
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.tags_updated, false);
+  assert.equal(body.reason, 'UNGROUNDED_TAGS');
+  assert.deepEqual(body.ungrounded, ['记忆不牢', '缺乏自信']);
+  assert.deepEqual(body.tags, ['专注度高'], '旧标签必须保留');
+  assert.ok(Array.isArray(body.suggestion));
+  assert.ok(body.suggestion.length >= 1 && body.suggestion.length <= 3);
+  assert.ok(
+    body.suggestion.every((tag) => tagPolarity(tag) === 'positive'),
+    '夸奖型反馈的候选应是正向标签',
+  );
+  assert.equal(body.tags_source, 'auto');
+});
+
+test('模型上游失败且有反馈：保留旧标签并返回 suggestion', async () => {
+  mock.state.failNextChat = 1;
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '作业完成得很认真，也愿意主动帮助同学',
+    ...llmBody(),
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.tags_updated, false);
+  assert.equal(body.reason, 'LLM_UPSTREAM');
+  assert.deepEqual(body.tags, []);
+  assert.ok(Array.isArray(body.suggestion));
+  assert.ok(body.suggestion.includes('作业认真'));
+  assert.ok(body.suggestion.length <= 3);
+});
+
+test('未配置模型但有反馈：同样返回 suggestion 兜底', async () => {
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '这周复习不到位，作业也拖拉',
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.tags_updated, false);
+  assert.equal(body.reason, 'LLM_NOT_CONFIGURED');
+  assert.ok(Array.isArray(body.suggestion));
+  assert.ok(body.suggestion.includes('复习不到位'));
+  assert.ok(body.suggestion.includes('作业拖延'));
+});
+
+test('手动标签被刷新覆盖后 tags_source 回到 auto', async () => {
+  await ctx.client.call('POST', `/api/students/${student.id}/feedbacks`, {
+    content: '上课很专注',
+  });
+
+  const manual = await ctx.client.call('PATCH', `/api/students/${student.id}/tags`, {
+    tags: ['书写工整', '会做笔记'],
+  });
+  assert.equal(manual.statusCode, 200);
+  assert.equal(manual.json().tags_source, 'manual');
+
+  mock.state.tagReply = '{"tags":["专注度高"]}';
+  const res = await ctx.client.call('POST', `/api/students/${student.id}/tags/refresh`, llmBody());
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.equal(body.tags_updated, true);
+  assert.deepEqual(body.tags, ['专注度高']);
+  assert.equal(body.tags_source, 'auto');
+
+  const detail = (await ctx.client.call('GET', `/api/students/${student.id}`)).json();
+  assert.deepEqual(detail.tags, ['专注度高']);
+  assert.equal(detail.tags_source, 'auto');
 });

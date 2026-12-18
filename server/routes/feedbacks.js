@@ -45,6 +45,7 @@ export default async function feedbackRoutes(app) {
       tags_cleared: result.tags_cleared,
       tags: fresh.tags,
       tags_at: fresh.tags_at,
+      tags_source: fresh.tags_source,
     };
   });
 
@@ -77,6 +78,7 @@ export default async function feedbackRoutes(app) {
     return {
       feedback,
       tags: tagResult.tags,
+      tags_source: tagResult.tags_source ?? 'auto',
       tags_updated: tagResult.tags_updated,
       ...(tagResult.tags_at !== undefined ? { tags_at: tagResult.tags_at } : {}),
       ...(tagResult.reason ? { reason: tagResult.reason } : {}),
@@ -84,6 +86,7 @@ export default async function feedbackRoutes(app) {
       ...(tagResult.raw_preview !== undefined ? { raw_preview: tagResult.raw_preview } : {}),
       ...(tagResult.echoed_vocabulary ? { echoed_vocabulary: true } : {}),
       ...(tagResult.ungrounded?.length ? { ungrounded: tagResult.ungrounded } : {}),
+      ...(tagResult.suggestion?.length ? { suggestion: tagResult.suggestion } : {}),
       ...(tagResult.dropped?.length ? { dropped: tagResult.dropped } : {}),
       ...(tagResult.truncated ? { truncated: true } : {}),
     };
@@ -108,6 +111,7 @@ export default async function feedbackRoutes(app) {
 
     return {
       tags: result.tags,
+      tags_source: result.tags_source ?? 'auto',
       tags_updated: result.tags_updated,
       ...(result.tags_at !== undefined ? { tags_at: result.tags_at } : {}),
       ...(result.reason ? { reason: result.reason } : {}),
@@ -115,6 +119,7 @@ export default async function feedbackRoutes(app) {
       ...(result.raw_preview !== undefined ? { raw_preview: result.raw_preview } : {}),
       ...(result.echoed_vocabulary ? { echoed_vocabulary: true } : {}),
       ...(result.ungrounded?.length ? { ungrounded: result.ungrounded } : {}),
+      ...(result.suggestion?.length ? { suggestion: result.suggestion } : {}),
       ...(result.dropped?.length ? { dropped: result.dropped } : {}),
       ...(result.truncated ? { truncated: true } : {}),
     };

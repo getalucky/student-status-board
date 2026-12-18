@@ -2,13 +2,15 @@
  * 学生卡片 CRUD（技术方案 §5 / §6.5）。
  * 拖动换栏 = PATCH {weekday, sort}；只给 weekday 时自动追加到目标栏末尾。
  */
-import { notFound, parseOrThrow } from '../lib/errors.js';
+import { badRequest, notFound, parseOrThrow } from '../lib/errors.js';
 import {
   idParamSchema,
   studentCreateSchema,
   studentDeleteSchema,
   studentPatchSchema,
+  studentTagsPatchSchema,
 } from '../lib/schemas.js';
+import { MAX_TAGS, VOCAB_SET } from '../lib/tags.js';
 
 export default async function studentRoutes(app) {
   const repo = app.students;
@@ -57,5 +59,38 @@ export default async function studentRoutes(app) {
     const deleted = repo.remove(id);
     if (!deleted) throw notFound('学生不存在');
     return { ok: true, deleted };
+  });
+
+  /**
+   * 手动设置标签（老师勾选，模型给不出标签时的兜底）。
+   * 词表外标签 → 400；去重；超 MAX_TAGS 截断；空数组＝清空；
+   * 成功后 tags_at 落库、tags_source='manual'，返回学生 DTO。
+   */
+  app.patch('/students/:id/tags', auth, async (req) => {
+    const { id } = parseOrThrow(idParamSchema, req.params, '路径参数');
+    const payload = parseOrThrow(studentTagsPatchSchema, req.body, '标签参数');
+    repo.mustGet(id);
+
+    const tags = [];
+    const invalid = [];
+    for (const raw of payload.tags) {
+      const tag = raw.trim();
+      if (!tag) continue;
+      if (!VOCAB_SET.has(tag)) {
+        if (!invalid.includes(tag)) invalid.push(tag);
+        continue;
+      }
+      if (!tags.includes(tag)) tags.push(tag);
+    }
+
+    if (invalid.length) {
+      throw badRequest(
+        `标签不在词表内：${invalid.join('、')}`,
+        'VALIDATION_ERROR',
+        { invalid_tags: invalid },
+      );
+    }
+
+    return repo.setTagsManual(id, tags.slice(0, MAX_TAGS));
   });
 }

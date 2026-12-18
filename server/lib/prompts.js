@@ -4,6 +4,15 @@
 import { VOCABULARY, VOCAB_CATEGORIES } from './tags.js';
 import { formatShanghaiDate, formatShanghaiDateTime } from './time.js';
 
+/** polarity → 中文标记（只有 3 个值，不是第二份词表；标签本身仍只从 JSON 读） */
+const POLARITY_LABELS = Object.freeze({
+  positive: '正向',
+  attention: '需关注',
+  status: '状态',
+});
+
+const polarityLabel = (polarity) => POLARITY_LABELS[polarity] ?? String(polarity);
+
 /** 标签抽取：最近 10 条反馈 + 固定词表 → {"tags": [...]} */
 export function buildTagMessages({ studentName, feedbacks, maxTags = 3 }) {
   const list = feedbacks
@@ -11,31 +20,44 @@ export function buildTagMessages({ studentName, feedbacks, maxTags = 3 }) {
     .join('\n');
 
   // 词表按类别分组列给模型：模型分不清「正向」和「需关注」时会照着夸奖挑出反向标签
-  const grouped = VOCAB_CATEGORIES.filter((group) => Array.isArray(group.tags) && group.tags.length)
-    .map((group) => `${group.label}：${group.tags.join('、')}`)
+  const groups = VOCAB_CATEGORIES.filter((group) => Array.isArray(group.tags) && group.tags.length);
+  const allTags = groups.flatMap((group) => group.tags);
+  const grouped = groups
+    .map((group) => `${group.label}：${group.tags.map((tag) => tag.label).join('、')}`)
     .join('；');
+
+  // 判据段落由 shared/vocabulary.json 生成：每条「标签（极性）＝evidenceHint」，按类别分组。
+  // 带上 polarity 标记，规则 3 才可能按极性说话，而不是按类别名把 learning / social 里的正向标签排除掉。
+  const criteriaBlock = groups
+    .map(
+      (group) =>
+        `【${group.label}】\n${group.tags
+          .map((tag) => `${tag.label}（${polarityLabel(tag.polarity)}）＝${tag.evidenceHint}`)
+          .join('\n')}`,
+    )
+    .join('\n');
+
+  // 状态类标签举例也从 JSON 取，避免第二份硬编码
+  const statusExample = allTags
+    .filter((tag) => tag.polarity === 'status')
+    .slice(0, 2)
+    .map((tag) => tag.label)
+    .join('、');
 
   const system = [
     '你是一名严谨的学情分析助手，负责把老师日常记录的学生反馈归纳成固定的表现标签。',
     `只能从下面这份固定词表里选（共 ${VOCABULARY.length} 个）：${grouped || VOCABULARY.join('、')}。`,
-    `最多选 ${maxTags} 个，宁少勿滥；只输出一个 JSON 对象，形如 {"tags":["标签1","标签2"]}，不要任何解释、不要代码块。`,
+    `最多选 ${maxTags} 个；只输出一个 JSON 对象，形如 {"tags":["标签1","标签2"]}，不要任何解释、不要代码块。`,
+    '每个标签的判据（标签（极性）＝什么情况下才选它）：',
+    criteriaBlock,
     '判断规则（按顺序执行）：',
-    '1. 每个标签都必须在反馈原文里有明确依据，找不到依据就不选；宁可少给，也不要凑满。',
-    '2. 反馈是夸奖、进步、做得好的，只从「正向表现」里选；不要为了显得「客观」「全面」而补一个负面标签。',
-    '3. 「需关注」「状态类」各有判据，反馈里没写到的方面一律不要凭印象补：',
-    '   注意力不集中＝上课说话、吵闹、走神、分心、要反复提醒才回到课堂；',
-    '   粗心马虎＝反复算错、漏做、写错、不检查；',
-    '   基础薄弱＝基础差、跟不上、明显落后；',
-    '   主动性不足＝要反复催才动手、依赖老师手把手、不肯自己试；',
-    '   作业拖延＝拖到最后一刻、作业不交；',
-    '   畏难情绪＝遇到困难就想放弃、抵触尝试；',
-    '   记忆不牢＝记不住学过的内容（只是忘带东西不算）；',
-    '   缺乏自信＝不敢说、不敢答、不敢尝试；',
-    '   情绪波动、状态起伏、瓶颈期、适应期＝反馈里明确写出这种状态才选。',
-    '4. 强度门槛：带「个别」「偶尔」「有时」「一次」「只不过」「只是」的轻微提醒不算问题，不要选负面标签；',
+    '1. 每个标签都必须在反馈原文里有明确依据，找不到依据就不选；词表之外的词一律不要输出。',
+    '2. 至少给 1 个标签：反馈里有 2~3 个不同方向的明确证据就给 2~3 个；证据只够支撑一个方面就只给一个，不要为了凑数补标签。',
+    `3. 反馈是夸奖、进步、做得好的，只选标了「正向」的标签（不管是哪个类别里的）；不要为了显得「客观」「全面」而补一个「需关注」标签。状态类标签（${statusExample} 等）只有反馈里明确写出这种状态才选。`,
+    '4. 强度门槛：带「个别」「偶尔」「有时」「一次」「只不过」「只是」的轻微提醒不算问题，不要选标了「需关注」的标签；',
     '   只有反复出现（经常、每次、总是、反复）才算。',
     '5. 把「能够记得以前学过的内容」「能独立完成」「理解得快」当作正面证据，绝不能反推成「记忆不牢」「基础薄弱」「主动性不足」。',
-    '6. 词表之外的词一律不要输出。',
+    '6. 若确实整段反馈没有任何可归类的表现，才输出 {"tags":[]}。',
     '示例：反馈「能够记得以前课堂上学习的搭建内容，带到下一节课使用，而且较快理解程序，能够独立编写、调试」→ {"tags":["理解力强","思维活跃"]}',
     '示例：反馈「对新知识掌握得不错，能顺利完成课堂内容，只不过有个别任务需要老师提醒、检查」→ {"tags":["理解力强"]}',
     '示例：反馈「每次上课都要老师催才动手，作业也经常拖到最后一刻」→ {"tags":["主动性不足","作业拖延"]}',
@@ -47,7 +69,7 @@ export function buildTagMessages({ studentName, feedbacks, maxTags = 3 }) {
     '最近反馈（时间从早到晚）：',
     list || '（无）',
     '',
-    `请综合上面这些反馈判断该生当前状态，从固定词表中选最多 ${maxTags} 个标签，输出 {"tags":[...]}。`,
+    `请综合上面这些反馈判断该生当前状态，从固定词表中选 1~${maxTags} 个标签（有几分证据就给几个），输出 {"tags":[...]}。`,
   ].join('\n');
 
   return [

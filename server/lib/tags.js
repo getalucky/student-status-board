@@ -12,45 +12,161 @@ import { PROJECT_ROOT } from '../config.js';
 
 const VOCAB_FILE = path.join(PROJECT_ROOT, 'shared', 'vocabulary.json');
 
+/** 词表允许的类别 key（新库/老数据都按这个集合认） */
+export const VOCAB_CATEGORY_KEYS = Object.freeze([
+  'positive',
+  'attention',
+  'learning',
+  'social',
+  'status',
+]);
+
+/** polarity 只允许这三种：正向 / 需关注 / 状态 */
+export const POLARITY_KEYS = Object.freeze(['positive', 'attention', 'status']);
+
+const MIN_TAGS_PER_CATEGORY = 3;
+const MIN_TOTAL_TAGS = 20;
+const MAX_TOTAL_TAGS = 60;
+const DEFAULT_FLAGS = 'u';
+
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+/**
+ * 词表结构校验（词表被改坏时启动即炸，别等标签校验静默失败）。
+ *
+ * 判据从「数量等于 20」换成「结构」：每类 ≥3、总数 20~60、标签不重复、
+ * 每条都有非空 criteria / evidenceHint、类别与 polarity 合法、正则必须能编译。
+ * @param {unknown} raw
+ * @returns {{maxPerStudent:number, categories:object[], criteria:Record<string,RegExp>, labels:string[]}}
+ */
+export function validateVocabulary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('shared/vocabulary.json 顶层必须是对象');
+  }
+  if (!Array.isArray(raw.categories) || !raw.categories.length) {
+    throw new Error('shared/vocabulary.json 缺少 categories 数组');
+  }
+
+  const maxPerStudent =
+    Number.isInteger(raw.maxPerStudent) && raw.maxPerStudent > 0 ? raw.maxPerStudent : 3;
+  const seen = new Set();
+  const categories = [];
+  const criteria = {};
+
+  for (const [index, group] of raw.categories.entries()) {
+    if (!group || typeof group !== 'object' || Array.isArray(group)) {
+      throw new Error(`categories[${index}] 必须是对象`);
+    }
+    const key = nonEmptyString(group.key);
+    if (!VOCAB_CATEGORY_KEYS.includes(key)) {
+      throw new Error(
+        `categories[${index}].key 非法：${String(group.key)}（允许 ${VOCAB_CATEGORY_KEYS.join(' / ')}）`,
+      );
+    }
+    if (categories.some((item) => item.key === key)) {
+      throw new Error(`categories 里类别重复：${key}`);
+    }
+    const label = nonEmptyString(group.label);
+    if (!label) throw new Error(`categories[${index}].label 不能为空`);
+
+    if (!Array.isArray(group.tags)) throw new Error(`categories[${index}].tags 必须是数组`);
+    if (group.tags.length < MIN_TAGS_PER_CATEGORY) {
+      throw new Error(
+        `categories[${index}]（${key}）至少要有 ${MIN_TAGS_PER_CATEGORY} 个标签，实际 ${group.tags.length} 个`,
+      );
+    }
+
+    const tags = [];
+    for (const [tagIndex, item] of group.tags.entries()) {
+      const where = `categories[${index}].tags[${tagIndex}]`;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`${where} 必须是对象`);
+      }
+      const tagLabel = nonEmptyString(item.label);
+      if (!tagLabel) throw new Error(`${where}.label 不能为空`);
+      if (seen.has(tagLabel)) throw new Error(`标签重复：${tagLabel}`);
+      seen.add(tagLabel);
+
+      const polarity = nonEmptyString(item.polarity);
+      if (!POLARITY_KEYS.includes(polarity)) {
+        throw new Error(
+          `${where}（${tagLabel}）.polarity 非法：${String(item.polarity)}（允许 ${POLARITY_KEYS.join(' / ')}）`,
+        );
+      }
+
+      const criteriaSource = nonEmptyString(item.criteria);
+      if (!criteriaSource) throw new Error(`${where}（${tagLabel}）.criteria 不能为空`);
+
+      const evidenceHint = nonEmptyString(item.evidenceHint);
+      if (!evidenceHint) throw new Error(`${where}（${tagLabel}）.evidenceHint 不能为空`);
+
+      const flags = nonEmptyString(item.flags) || DEFAULT_FLAGS;
+      let pattern;
+      try {
+        pattern = new RegExp(criteriaSource, flags);
+      } catch (err) {
+        throw new Error(`${where}（${tagLabel}）判据正则编译失败：${err.message}`);
+      }
+
+      tags.push({ label: tagLabel, polarity, criteria: criteriaSource, flags, evidenceHint });
+      criteria[tagLabel] = pattern;
+    }
+
+    categories.push({ key, label, tags });
+  }
+
+  if (seen.size < MIN_TOTAL_TAGS || seen.size > MAX_TOTAL_TAGS) {
+    throw new Error(
+      `shared/vocabulary.json 标签总数应为 ${MIN_TOTAL_TAGS}~${MAX_TOTAL_TAGS} 个，实际 ${seen.size} 个`,
+    );
+  }
+
+  return { maxPerStudent, categories, criteria, labels: [...seen] };
+}
+
 function loadVocabulary() {
-  const raw = JSON.parse(fs.readFileSync(VOCAB_FILE, 'utf8'));
-  const flat = Array.isArray(raw.tags) ? raw.tags : [];
-  const fromCategories = Array.isArray(raw.categories)
-    ? raw.categories.flatMap((c) => (Array.isArray(c.tags) ? c.tags : []))
-    : [];
-  const tags = flat.length ? flat : fromCategories;
-  const unique = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))];
-  return {
-    tags: unique,
-    maxPerStudent: Number.isInteger(raw.maxPerStudent) && raw.maxPerStudent > 0 ? raw.maxPerStudent : 3,
-    categories: Array.isArray(raw.categories) ? raw.categories : [],
-  };
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(VOCAB_FILE, 'utf8'));
+  } catch (err) {
+    throw new Error(`读取 shared/vocabulary.json 失败：${err.message}`);
+  }
+  return validateVocabulary(raw);
 }
 
 const loaded = loadVocabulary();
 
-/** 20 个固定标签（顺序即词表顺序） */
-export const VOCABULARY = Object.freeze(loaded.tags);
+/** 固定标签（顺序即词表顺序） */
+export const VOCABULARY = Object.freeze(loaded.labels);
 export const VOCAB_SET = new Set(VOCABULARY);
 export const MAX_TAGS = loaded.maxPerStudent;
+/** 类别 → 标签元数据（label / polarity / criteria / flags / evidenceHint） */
 export const VOCAB_CATEGORIES = Object.freeze(loaded.categories);
 
-if (VOCABULARY.length !== 20) {
-  // 词表被改坏时早点炸，别等标签校验静默失败
-  throw new Error(`shared/vocabulary.json 词表应为 20 个，实际 ${VOCABULARY.length} 个`);
-}
+/** 标签 → 判据正则：唯一来源是 shared/vocabulary.json（不再第二份硬编码） */
+export const TAG_CRITERIA = Object.freeze(loaded.criteria);
 
-/** 文本里出现这么多个不同标签，基本可以判定模型在复读词表/提示词，不是真的在选标签 */
-const ECHO_THRESHOLD = 10;
+/** 过渡别名：以前只有负面标签有判据，现在每条标签都有 */
+export const NEGATIVE_TAG_CRITERIA = TAG_CRITERIA;
 
-/** 标签 → 词表类别（positive / attention / status） */
+/**
+ * 文本里出现这么多个不同标签，基本可以判定模型在复读词表/提示词，不是真的在选标签。
+ * 词表变大后固定 10 会误判，按比例动态算（36 个 ⇒ 13）。
+ */
+export const ECHO_THRESHOLD = Math.max(10, Math.ceil(VOCABULARY.length * 0.35));
+
+/** 标签 → 词表类别（positive / attention / learning / social / status） */
 const CATEGORY_OF_TAG = new Map();
+/** 标签 → polarity（positive / attention / status） */
+const POLARITY_OF_TAG = new Map();
+const TAG_META = new Map();
 for (const group of VOCAB_CATEGORIES) {
-  const key = typeof group.key === 'string' ? group.key.trim() : '';
-  if (!key || !Array.isArray(group.tags)) continue;
-  for (const tag of group.tags) {
-    const label = String(tag).trim();
-    if (label) CATEGORY_OF_TAG.set(label, key);
+  for (const item of group.tags) {
+    CATEGORY_OF_TAG.set(item.label, group.key);
+    POLARITY_OF_TAG.set(item.label, item.polarity);
+    TAG_META.set(item.label, Object.freeze({ ...item, category: group.key }));
   }
 }
 
@@ -59,48 +175,37 @@ export function tagCategoryKey(tag) {
   return typeof tag === 'string' ? (CATEGORY_OF_TAG.get(tag) ?? null) : null;
 }
 
-/**
- * 「非正向」类别：需关注 / 状态类。
- * 正向表现可以只凭「做得好」下结论；这两类必须有明确的问题描述做依据。
- */
-const NON_POSITIVE_CATEGORIES = new Set(['attention', 'status']);
+/** 标签的 polarity（词表里查不到的返回 null） */
+export function tagPolarity(tag) {
+  return typeof tag === 'string' ? (POLARITY_OF_TAG.get(tag) ?? null) : null;
+}
+
+/** 标签元数据（label / polarity / criteria / flags / evidenceHint / category） */
+export function tagMeta(tag) {
+  return typeof tag === 'string' ? (TAG_META.get(tag) ?? null) : null;
+}
 
 /**
- * 每个负面标签自己的判据：反馈原文命中该标签自己的说法才放行。
- *
- * 以前是「全文出现任一负面词就全放行」，于是「忘记带笔记本」能推出「粗心马虎」、
- * 「个别任务需要老师提醒、检查」能推出「主动性不足」——轻微提醒被翻译成重标签。
+ * 需要证据闸的 polarity：需关注 / 状态类。
+ * 正向表现可以只凭「做得好」下结论；这两类必须有明确的问题描述做依据。
+ * 判定按 polarity（不是类别）：learning / social 里的负面标签同样要过闸。
+ */
+const GATED_POLARITIES = new Set(['attention', 'status']);
+
+/**
+ * 这个标签在反馈原文里有没有它自己的依据（没有判据的一律不放行）。
  * 判据写得偏窄：宁可漏判，也不乱扣帽子。
  */
-export const NEGATIVE_TAG_CRITERIA = Object.freeze({
-  // 上课说话/吵闹/走神才叫注意力，光"和同学说话"这种一笔带过不算
-  注意力不集中: /(注意力不集中|不专注|不专心|不专一|分心|走神|开小差|东张西望|话[^，。；\n]{0,6}(多|吵)|(上课|课堂|和同学)[^，。；\n]{0,6}(说话|聊天|吵闹)|需要[^，。；\n]{0,6}提醒[^，。；\n]{0,6}(回到|集中|注意))/,
-  // 要「反复错/漏/不检查」，忘带东西不算粗心
-  粗心马虎: /(粗心|马虎|漏做|漏掉|写错|算错|看错|笔误|(不|没|忘(记)?)[^，。；\n]{0,2}检查)/,
-  基础薄弱: /(基础[^，。；\n]{0,4}(薄弱|差)|底子[^，。；\n]{0,3}(薄|差)|跟不上|明显落后|比较弱|较弱|较差|比较差|能力[^，。；\n]{0,4}(弱|差)|(有待|需要|还需)[^，。；\n]{0,3}(加强|提高)|还不太行|不太行|比较(薄|弱))/,
-  // 要「催/督促/依赖/自己不肯想」，只是"需要老师提醒、检查"不算
-  主动性不足: /(催(促)?|督促|不主动|不太主动|不爱动脑|依赖老师|不肯自己|不愿自己|等老师|推一下就动|不太自己(思考|动手)|抵触[^，。；\n]{0,4}(思考|动手|尝试)|要老师[^，。；\n]{0,6}才)/,
-  作业拖延: /(拖延|拖拉|拖沓|磨蹭|拖到|作业[^，。；\n]{0,4}(没|不)(做|写|交))/,
-  畏难情绪: /(畏难|想放弃|放弃|气馁|抵触|抗拒|不敢(试|动手|下笔)|怕难)/,
-  // 忘带笔记本 ≠ 记忆不牢，只认"记不住内容"
-  记忆不牢: /(记不住|记不清|记不牢|没记住|遗忘|学过[^，。；\n]{0,3}就忘|记性(差|不好)|忘记(?!带|拿|做|交|写))/,
-  缺乏自信: /(缺乏自信|不自信|没信心|不敢(说|答|举手|尝试))/,
-  情绪波动: /(情绪[^，。；\n]{0,4}(波动|不稳|低落|不好)|闹情绪|发脾气)/,
-  状态起伏: /(状态[^，。；\n]{0,4}(起伏|不稳)|忽好忽坏)/,
-  瓶颈期: /(瓶颈|停滞|长时间[^，。；\n]{0,6}(没|没有)(进步|突破))/,
-  适应期: /(适应期|不适应|刚(来|转来)|新生)/,
-});
-
-/** 这个负面标签在反馈原文里有没有它自己的依据（没有判据的一律不放行） */
 export function hasTagEvidence(tag, text) {
-  const pattern = NEGATIVE_TAG_CRITERIA[tag];
+  const pattern = TAG_CRITERIA[tag];
   if (!pattern) return false;
+  pattern.lastIndex = 0;
   return pattern.test(typeof text === 'string' ? text : '');
 }
 
 /**
- * 剔除没有依据的非正向标签（需关注 / 状态类），逐个标签判：
- * 该标签自己的判据没命中就丢掉；正向标签不受影响。
+ * 剔除没有依据的标签，逐个标签判：
+ * polarity 为 attention / status 的标签，自己的判据没命中就丢掉；positive 不受闸。
  * @param {string[]} tags 已通过词表校验的标签
  * @param {string} feedbackText 参与判断的反馈原文（多条用换行拼接）
  * @returns {{tags: string[], dropped: string[]}}
@@ -112,12 +217,40 @@ export function dropUngroundedTags(tags, feedbackText) {
   const kept = [];
   const dropped = [];
   for (const tag of list) {
-    const category = tagCategoryKey(tag);
-    const nonPositive = Boolean(category && NON_POSITIVE_CATEGORIES.has(category));
-    if (nonPositive && !hasTagEvidence(tag, feedbackText)) dropped.push(tag);
+    const polarity = tagPolarity(tag);
+    const gated = Boolean(polarity && GATED_POLARITIES.has(polarity));
+    if (gated && !hasTagEvidence(tag, feedbackText)) dropped.push(tag);
     else kept.push(tag);
   }
   return { tags: kept, dropped };
+}
+
+/**
+ * 候选标签兜底：模型给不出有效标签时，用本地判据从反馈原文里捞候选。
+ * 按首次命中位置排序（越靠前越贴近原文叙述顺序），排除已有标签，截断到 max。
+ * @param {string} text 反馈原文（多条用换行拼接）
+ * @param {{exclude?: string[], max?: number}} [opts]
+ * @returns {string[]}
+ */
+export function suggestTags(text, opts = {}) {
+  if (typeof text !== 'string' || !text) return [];
+  const exclude = new Set(
+    Array.isArray(opts.exclude) ? opts.exclude.filter((tag) => typeof tag === 'string') : [],
+  );
+  const limit = Number.isInteger(opts.max) && opts.max > 0 ? opts.max : MAX_TAGS;
+
+  const hits = [];
+  for (const tag of VOCABULARY) {
+    if (exclude.has(tag)) continue;
+    const pattern = TAG_CRITERIA[tag];
+    if (!pattern) continue;
+    pattern.lastIndex = 0;
+    const match = pattern.exec(text);
+    if (match) hits.push({ tag, index: match.index });
+  }
+
+  hits.sort((a, b) => a.index - b.index);
+  return hits.slice(0, limit).map((hit) => hit.tag);
 }
 
 const WRAP_QUOTES = '"\'`“”‘’「」『』';
@@ -177,7 +310,7 @@ function splitTagString(value) {
  * - 去重
  * - 超过 max 个（默认 3）截断
  * - tags 为空 ⇒ valid=false（调用方保留旧标签）
- * - 一次出现 >=10 个不同词表标签 ⇒ 视为复读词表，valid=false
+ * - 一次出现 >= ECHO_THRESHOLD 个不同词表标签 ⇒ 视为复读词表，valid=false
  * @param {unknown} input
  * @param {{max?: number}} [opts]
  */
@@ -256,7 +389,7 @@ function tryParseJson(candidate) {
   return undefined;
 }
 
-/** 文本里是否出现了 >=10 个不同词表标签（模型复读词表/提示词的典型特征） */
+/** 文本里是否出现了 >= ECHO_THRESHOLD 个不同词表标签（模型复读词表/提示词的典型特征） */
 export function isVocabularyEcho(text) {
   if (typeof text !== 'string' || !text) return false;
   let count = 0;
@@ -269,7 +402,7 @@ export function isVocabularyEcho(text) {
   return false;
 }
 
-/** 在文本里按出现顺序找词表标签；>=10 个不同标签视为复读词表，返回 null */
+/** 在文本里按出现顺序找词表标签；>= ECHO_THRESHOLD 个不同标签视为复读词表，返回 null */
 function scanVocabularyTags(text) {
   if (typeof text !== 'string' || !text) return null;
   const haystack = text.replace(/^\uFEFF/, '');

@@ -43,6 +43,7 @@ export function buildBackup(repo, { studentId } = {}) {
       sort: student.sort,
       tags: [...student.tags],
       tags_at: student.tags_at,
+      tags_source: student.tags_source ?? 'auto',
       created_at: student.created_at,
       updated_at: student.updated_at,
       // 反馈按时间从早到晚
@@ -132,6 +133,16 @@ function normalizeStudent(raw, index) {
   }
 
   const tagsAt = optionalFiniteNumber(raw.tags_at, `${label}.tags_at`, null);
+
+  // 手动/自动：老备份没有这个字段，缺省 auto
+  let tagsSource = 'auto';
+  if (raw.tags_source !== undefined && raw.tags_source !== null) {
+    if (raw.tags_source !== 'auto' && raw.tags_source !== 'manual') {
+      throw invalidBackup(`${label}.tags_source 只能是 auto 或 manual`);
+    }
+    tagsSource = raw.tags_source;
+  }
+
   const createdAt = optionalFiniteNumber(raw.created_at, `${label}.created_at`, null);
   const updatedAt = optionalFiniteNumber(raw.updated_at, `${label}.updated_at`, null);
 
@@ -152,6 +163,7 @@ function normalizeStudent(raw, index) {
     sort,
     tags,
     tags_at: tagsAt,
+    tags_source: tagsSource,
     created_at: createdAt,
     updated_at: updatedAt,
     feedbacks,
@@ -325,12 +337,12 @@ export function importBackup(
     ),
     maxSort: db.prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM students WHERE weekday = ?'),
     insertStudent: db.prepare(
-      `INSERT INTO students (name, school, weekday, sort, tags_json, tags_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO students (name, school, weekday, sort, tags_json, tags_at, tags_source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ),
     updateStudent: db.prepare(
       `UPDATE students
-          SET name = ?, school = ?, weekday = ?, sort = ?, tags_json = ?, tags_at = ?, created_at = ?, updated_at = ?
+          SET name = ?, school = ?, weekday = ?, sort = ?, tags_json = ?, tags_at = ?, tags_source = ?, created_at = ?, updated_at = ?
         WHERE id = ?`,
     ),
     deleteFeedbacks: db.prepare('DELETE FROM feedbacks WHERE student_id = ?'),
@@ -367,6 +379,7 @@ export function importBackup(
           student.sort ?? existing.sort,
           JSON.stringify(student.tags),
           student.tags_at,
+          student.tags_source ?? 'auto',
           student.created_at ?? existing.created_at,
           student.updated_at ?? now,
           studentId,
@@ -385,6 +398,7 @@ export function importBackup(
           nextSort,
           JSON.stringify(student.tags),
           student.tags_at,
+          student.tags_source ?? 'auto',
           createdAt,
           student.updated_at ?? createdAt,
         );

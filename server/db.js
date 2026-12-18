@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS students (
   sort       REAL NOT NULL DEFAULT 0,
   tags_json  TEXT NOT NULL DEFAULT '[]',
   tags_at    INTEGER,
+  tags_source TEXT NOT NULL DEFAULT 'auto',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -55,6 +56,31 @@ CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 `;
 
 /**
+ * 当前库结构版本（PRAGMA user_version）。
+ * 1 = students 带 tags_source 列（v1.3）。
+ */
+export const SCHEMA_VERSION = 1;
+
+/**
+ * 轻量迁移：老库（v1.2.x）的 students 没有 tags_source 列。
+ * user_version 0 → 1：列不存在才 ALTER，再置 user_version = 1；
+ * 新库建表时就带列，这里只是把版本号补成 1。
+ * @param {import('better-sqlite3').Database} db
+ * @returns {number} 迁移后的版本
+ */
+export function migrateDatabase(db) {
+  const current = Number(db.pragma('user_version', { simple: true })) || 0;
+  if (current >= SCHEMA_VERSION) return current;
+
+  const columns = db.pragma('table_info(students)').map((column) => column.name);
+  if (!columns.includes('tags_source')) {
+    db.exec("ALTER TABLE students ADD COLUMN tags_source TEXT NOT NULL DEFAULT 'auto'");
+  }
+  db.pragma(`user_version = ${SCHEMA_VERSION}`);
+  return SCHEMA_VERSION;
+}
+
+/**
  * 打开数据库并建表。
  * @param {string} dbPath 绝对路径，或 ':memory:'
  * @param {object} [opts]
@@ -76,6 +102,7 @@ export function openDatabase(dbPath, opts = {}) {
   db.pragma('busy_timeout = 5000');
 
   db.exec(SCHEMA_SQL);
+  migrateDatabase(db);
 
   // 每次连接都确认外键真的开着（pragma 是连接级的，不可跨连接继承）
   const fk = db.pragma('foreign_keys', { simple: true });

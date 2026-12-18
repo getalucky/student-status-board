@@ -2,8 +2,18 @@
  * 标签更新（技术方案 §6.2）。
  * 取该生最近 N 条（默认 10）反馈 + 固定词表交给模型，校验后落库。
  * 失败不抛：返回 tags_updated:false + reason，由路由决定是否降级为 200。
+ *
+ * 模型给不出有效标签时（空 / 词表外 / 全部无依据 / 模型不可用），旧标签保留，
+ * 同时用本地判据从反馈原文捞 ≤3 个候选（suggestion），前端可「一键采纳」。
  */
-import { MAX_TAGS, dropUngroundedTags, extractTagArray, isVocabularyEcho, normalizeTags } from './tags.js';
+import {
+  MAX_TAGS,
+  dropUngroundedTags,
+  extractTagArray,
+  isVocabularyEcho,
+  normalizeTags,
+  suggestTags,
+} from './tags.js';
 import { buildTagMessages } from './prompts.js';
 
 /**
@@ -11,19 +21,37 @@ import { buildTagMessages } from './prompts.js';
  * @param {import('./llm.js').LlmClient} deps.llm
  * @param {ReturnType<import('./students.js').createStudentRepo>} deps.repo
  * @param {{feedbackContextSize: number}} deps.cfg
- * @param {{id:number, name:string, tags:string[]}} deps.student
+ * @param {{id:number, name:string, tags:string[], tags_source?:string}} deps.student
  * @param {{base_url:string, api_key:string, model?:string}|null} deps.credential
  * @param {{throwOnLlmError?: boolean}} [options] 手动刷新时把上游故障抛出去（502），保存反馈时降级
- * @returns {Promise<{tags:string[], tags_updated:boolean, tags_at?:number|null, reason?:string, dropped?:string[], truncated?:boolean, message?:string}>}
+ * @returns {Promise<{tags:string[], tags_source:string, tags_updated:boolean, tags_at?:number|null, reason?:string, dropped?:string[], ungrounded?:string[], suggestion?:string[], truncated?:boolean, message?:string}>}
  */
 export async function computeTags({ llm, repo, cfg, student, credential }, options = {}) {
   const feedbacks = repo.feedbacks(student.id, { limit: cfg.feedbackContextSize });
+  const currentSource = student.tags_source ?? 'auto';
 
   if (!feedbacks.length) {
-    return { tags: student.tags, tags_updated: false, reason: 'NO_FEEDBACKS' };
+    return {
+      tags: student.tags,
+      tags_source: currentSource,
+      tags_updated: false,
+      reason: 'NO_FEEDBACKS',
+    };
   }
+
+  // 证据原文：多条用换行拼接（判据和候选兜底都读它）
+  const evidenceText = feedbacks.map((f) => f.content ?? '').join('\n');
+  /** 兜底候选：排除当前已有标签，最多 3 个 */
+  const suggestion = () => suggestTags(evidenceText, { exclude: student.tags, max: MAX_TAGS });
+
   if (!credential || !credential.model) {
-    return { tags: student.tags, tags_updated: false, reason: 'LLM_NOT_CONFIGURED' };
+    return {
+      tags: student.tags,
+      tags_source: currentSource,
+      tags_updated: false,
+      reason: 'LLM_NOT_CONFIGURED',
+      suggestion: suggestion(),
+    };
   }
 
   let content;
@@ -51,8 +79,10 @@ export async function computeTags({ llm, repo, cfg, student, credential }, optio
     if (options.throwOnLlmError) throw err;
     return {
       tags: student.tags,
+      tags_source: currentSource,
       tags_updated: false,
       reason: err?.code || 'LLM_UPSTREAM',
+      suggestion: suggestion(),
       message: err?.message || '标签更新失败',
     };
   }
@@ -67,9 +97,11 @@ export async function computeTags({ llm, repo, cfg, student, credential }, optio
     const preview = typeof content === 'string' ? content.slice(0, 500) : '';
     return {
       tags: student.tags,
+      tags_source: currentSource,
       tags_updated: false,
       reason: 'INVALID_TAGS',
       dropped: normalized.dropped,
+      suggestion: suggestion(),
       raw_preview: preview,
       ...(echoed ? { echoed_vocabulary: true } : {}),
       message: echoed
@@ -79,26 +111,29 @@ export async function computeTags({ llm, repo, cfg, student, credential }, optio
   }
 
   // 第二道闸：词表校验只能保证「词是对的」，管不了「话是错的」。
-  // 反馈里完全没有问题描述时，需关注 / 状态类标签属于凭空猜测，一律丢掉。
-  const evidenceText = feedbacks.map((f) => f.content ?? '').join('\n');
+  // polarity 为 attention / status 的标签必须命中自己的判据，否则丢掉；positive 不受闸。
   const guarded = dropUngroundedTags(normalized.tags, evidenceText);
 
   if (!guarded.tags.length) {
     const preview = typeof content === 'string' ? content.slice(0, 500) : '';
     return {
       tags: student.tags,
+      tags_source: currentSource,
       tags_updated: false,
       reason: 'UNGROUNDED_TAGS',
       dropped: [...(normalized.dropped ?? []), ...guarded.dropped],
       ungrounded: guarded.dropped,
+      suggestion: suggestion(),
       raw_preview: preview,
       message: `模型给出的标签在反馈里找不到依据（${guarded.dropped.join('、')}），已保留旧标签`,
     };
   }
 
+  // 自动刷新一律覆盖成 auto（手动标签被刷新覆盖后回到 auto）
   const updated = repo.setTags(student.id, guarded.tags);
   return {
     tags: updated.tags,
+    tags_source: updated.tags_source,
     tags_at: updated.tags_at,
     tags_updated: true,
     dropped: [...(normalized.dropped ?? []), ...guarded.dropped],

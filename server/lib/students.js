@@ -25,6 +25,8 @@ export function toStudentDto(row) {
     sort: Number(row.sort),
     tags: parseTags(row.tags_json),
     tags_at: row.tags_at === null || row.tags_at === undefined ? null : Number(row.tags_at),
+    // 标签来源：auto＝模型自动算的，manual＝老师手动设置的
+    tags_source: row.tags_source === 'manual' ? 'manual' : 'auto',
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };
@@ -67,7 +69,12 @@ export function createStudentRepo(db, cfg = {}) {
     updateSchool: db.prepare('UPDATE students SET school = ?, updated_at = ? WHERE id = ?'),
     updateWeekday: db.prepare('UPDATE students SET weekday = ?, updated_at = ? WHERE id = ?'),
     updateSort: db.prepare('UPDATE students SET sort = ?, updated_at = ? WHERE id = ?'),
-    updateTags: db.prepare('UPDATE students SET tags_json = ?, tags_at = ?, updated_at = ? WHERE id = ?'),
+    updateTags: db.prepare(
+      "UPDATE students SET tags_json = ?, tags_at = ?, tags_source = 'auto', updated_at = ? WHERE id = ?",
+    ),
+    updateTagsManual: db.prepare(
+      "UPDATE students SET tags_json = ?, tags_at = ?, tags_source = 'manual', updated_at = ? WHERE id = ?",
+    ),
     del: db.prepare('DELETE FROM students WHERE id = ?'),
 
     countFeedbacks: db.prepare('SELECT COUNT(*) AS n FROM feedbacks WHERE student_id = ?'),
@@ -88,7 +95,9 @@ export function createStudentRepo(db, cfg = {}) {
     ),
     getFeedback: db.prepare('SELECT * FROM feedbacks WHERE id = ?'),
     deleteFeedback: db.prepare('DELETE FROM feedbacks WHERE id = ? AND student_id = ?'),
-    clearTags: db.prepare('UPDATE students SET tags_json = ?, tags_at = NULL, updated_at = ? WHERE id = ?'),
+    clearTags: db.prepare(
+      "UPDATE students SET tags_json = ?, tags_at = NULL, tags_source = 'auto', updated_at = ? WHERE id = ?",
+    ),
 
     generationsDesc: db.prepare(
       'SELECT * FROM generations WHERE student_id = ? ORDER BY created_at DESC, id DESC LIMIT ?',
@@ -208,9 +217,15 @@ export function createStudentRepo(db, cfg = {}) {
       );
     },
 
-    /** 写标签（空数组表示清空，调用方保证只在有效时调用） */
+    /** 自动写标签（模型算出来的），tags_source 落成 'auto' */
     setTags(id, tags, now = Date.now()) {
       s.updateTags.run(JSON.stringify(tags), now, now, id);
+      return toStudentDto(s.get.get(id));
+    },
+
+    /** 手动设置标签（老师勾选），tags_at 同时落库，tags_source 落成 'manual' */
+    setTagsManual(id, tags, now = Date.now()) {
+      s.updateTagsManual.run(JSON.stringify(tags), now, now, id);
       return toStudentDto(s.get.get(id));
     },
 

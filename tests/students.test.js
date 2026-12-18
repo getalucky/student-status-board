@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
 import { createTestApp, resetData } from './helpers/harness.js';
+import { openDatabase } from '../server/db.js';
 
 let ctx;
 
@@ -163,4 +168,148 @@ test('删除：事务级联删掉反馈与生成历史', async () => {
 test('删除不存在的学生：404', async () => {
   const res = await del('/api/students/999999', { confirm: true });
   assert.equal(res.statusCode, 404);
+});
+
+// ---------------- 手动标签 PATCH /students/:id/tags ----------------
+
+const patchTags = (id, tags) => ctx.client.call('PATCH', `/api/students/${id}/tags`, { tags });
+
+test('手动设置标签：合法设置、tags_at 落库、tags_source=manual', async () => {
+  const created = (await post('/api/students', { name: '手动标签', weekday: 3 })).json();
+  assert.equal(created.tags_source, 'auto');
+  assert.deepEqual(created.tags, []);
+
+  const res = await patchTags(created.id, ['进步明显', '专注度高']);
+  assert.equal(res.statusCode, 200);
+  const body = res.json();
+  assert.deepEqual(body.tags, ['进步明显', '专注度高']);
+  assert.equal(body.tags_source, 'manual');
+  assert.ok(body.tags_at > 0, 'tags_at 必须落库');
+
+  const detail = (await ctx.client.call('GET', `/api/students/${created.id}`)).json();
+  assert.deepEqual(detail.tags, ['进步明显', '专注度高']);
+  assert.equal(detail.tags_source, 'manual');
+  assert.equal(detail.tags_at, body.tags_at);
+});
+
+test('手动设置标签：词表外标签 → 400 VALIDATION_ERROR，列出具体标签', async () => {
+  const created = (await post('/api/students', { name: '词表外', weekday: 3 })).json();
+  const res = await patchTags(created.id, ['进步明显', '瞎编标签', '另一个瞎编']);
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, 'VALIDATION_ERROR');
+  assert.match(res.json().message, /瞎编标签/);
+  assert.match(res.json().message, /另一个瞎编/);
+
+  const detail = (await ctx.client.call('GET', `/api/students/${created.id}`)).json();
+  assert.deepEqual(detail.tags, [], '被拒绝时不落库');
+  assert.equal(detail.tags_source, 'auto');
+});
+
+test('手动设置标签：去重、超过 3 个截断', async () => {
+  const created = (await post('/api/students', { name: '截断', weekday: 3 })).json();
+
+  const deduped = await patchTags(created.id, ['进步明显', '进步明显', '  专注度高  ']);
+  assert.equal(deduped.statusCode, 200);
+  assert.deepEqual(deduped.json().tags, ['进步明显', '专注度高']);
+
+  const truncated = await patchTags(created.id, ['进步明显', '专注度高', '作业认真', '书写工整']);
+  assert.equal(truncated.statusCode, 200);
+  assert.deepEqual(truncated.json().tags, ['进步明显', '专注度高', '作业认真']);
+});
+
+test('手动设置标签：空数组＝清空', async () => {
+  const created = (await post('/api/students', { name: '清空', weekday: 3 })).json();
+  await patchTags(created.id, ['进步明显']);
+  const cleared = await patchTags(created.id, []);
+  assert.equal(cleared.statusCode, 200);
+  assert.deepEqual(cleared.json().tags, []);
+  assert.equal(cleared.json().tags_source, 'manual');
+});
+
+test('手动设置标签：学生不存在 404、未登录 401、body 不合法 400', async () => {
+  const missing = await patchTags(999999, ['进步明显']);
+  assert.equal(missing.statusCode, 404);
+  assert.equal(missing.json().error, 'NOT_FOUND');
+
+  const created = (await post('/api/students', { name: '鉴权', weekday: 3 })).json();
+  const noTags = await ctx.client.call('PATCH', `/api/students/${created.id}/tags`, {});
+  assert.equal(noTags.statusCode, 400);
+  assert.equal(noTags.json().error, 'VALIDATION_ERROR');
+
+  const saved = ctx.client.cookie;
+  ctx.client.cookie = null;
+  const unauthorized = await ctx.client.call('PATCH', `/api/students/${created.id}/tags`, {
+    tags: ['进步明显'],
+  });
+  assert.equal(unauthorized.statusCode, 401);
+  ctx.client.cookie = saved;
+});
+
+// ---------------- 老库迁移 ----------------
+
+test('迁移：老库（无 tags_source、user_version 0）打开后补列并默认 auto', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssb-migrate-'));
+  const dbPath = path.join(dir, 'legacy.db');
+  try {
+    const legacy = new Database(dbPath);
+    legacy.exec(`
+      CREATE TABLE students (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL,
+        school     TEXT,
+        weekday    INTEGER NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+        sort       REAL NOT NULL DEFAULT 0,
+        tags_json  TEXT NOT NULL DEFAULT '[]',
+        tags_at    INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO students (name, weekday, tags_json, tags_at, created_at, updated_at)
+      VALUES ('老学生', 2, '["状态稳定"]', 1700000000000, 1, 1);
+    `);
+    legacy.close();
+
+    const db = openDatabase(dbPath);
+    try {
+      const columns = db.pragma('table_info(students)').map((column) => column.name);
+      assert.ok(columns.includes('tags_source'), '老库应补上 tags_source 列');
+      assert.equal(Number(db.pragma('user_version', { simple: true })), 1);
+
+      const row = db.prepare('SELECT * FROM students').get();
+      assert.equal(row.tags_source, 'auto', '老数据默认 auto');
+      assert.equal(row.name, '老学生');
+      assert.deepEqual(JSON.parse(row.tags_json), ['状态稳定']);
+      assert.equal(Number(row.tags_at), 1_700_000_000_000);
+    } finally {
+      db.close();
+    }
+
+    // 再打开一次：迁移幂等，不重复 ALTER
+    const again = openDatabase(dbPath);
+    try {
+      assert.equal(Number(again.pragma('user_version', { simple: true })), 1);
+      const columns = again.pragma('table_info(students)').map((column) => column.name);
+      assert.equal(columns.filter((name) => name === 'tags_source').length, 1);
+    } finally {
+      again.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('迁移：新库建表即带 tags_source 且 user_version=1', () => {
+  const db = openDatabase(':memory:');
+  try {
+    const columns = db.pragma('table_info(students)').map((column) => column.name);
+    assert.ok(columns.includes('tags_source'));
+    assert.equal(Number(db.pragma('user_version', { simple: true })), 1);
+    db.prepare(
+      'INSERT INTO students (name, weekday, created_at, updated_at) VALUES (?, ?, ?, ?)',
+    ).run('新学生', 1, 1, 1);
+    const row = db.prepare('SELECT * FROM students').get();
+    assert.equal(row.tags_source, 'auto');
+  } finally {
+    db.close();
+  }
 });

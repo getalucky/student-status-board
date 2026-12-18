@@ -99,6 +99,16 @@ export const studentDeleteSchema = z.object({
   confirm: z.literal(true, { message: '删除需要二次确认：请传 confirm: true' }),
 });
 
+/**
+ * PATCH /students/:id/tags
+ * 词表校验放在路由里（错误信息要列出具体是哪些标签不在词表），这里只管形状。
+ */
+export const studentTagsPatchSchema = z.object({
+  tags: z
+    .array(z.string().max(50, '单个标签最多 50 个字'), { message: 'tags 必须是字符串数组' })
+    .max(50, 'tags 一次最多提交 50 个'),
+});
+
 export const feedbackCreateSchema = z.object({
   content: z.string().trim().min(1, '反馈内容不能为空').max(5000, '反馈内容最多 5000 字'),
   // 用户录入时间：epoch 毫秒 / 秒级时间戳 / ISO 字符串，缺省为服务器当前时间
