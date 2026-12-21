@@ -42,6 +42,7 @@ npm.cmd start         # 启动服务，默认 http://127.0.0.1:3210
 - 手动备份：`npm.cmd run backup`
 - 页面内「设置 → 备份与恢复」可导出 / 导入 JSON 业务数据
 - 「检查更新」从 GitHub Release 获取更新包，也可以把更新包放入 `updates/` 离线更新
+- 更新包直连 GitHub 失败会自动换镜像（`deploy/release.json` 的 `mirror_prefixes`），也可用 `SSB_UPDATE_MIRRORS` 环境变量覆盖（逗号分隔）
 
 ## License
 

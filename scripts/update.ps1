@@ -636,11 +636,29 @@ try {
             $targetZip = Join-Path $updatesDir ($candidate.Version + '-' + $candidate.ZipName)
         }
         Write-Log ("下载更新包：{0}" -f $candidate.ZipUrl)
-        $oldProgress = $ProgressPreference
-        $ProgressPreference = 'SilentlyContinue'
-        try {
-            Invoke-WebRequest -Uri $candidate.ZipUrl -OutFile $targetZip -UseBasicParsing -Headers $candidate.Headers -TimeoutSec 1800
-        } finally { $ProgressPreference = $oldProgress }
+        $mirrorPrefixes = @()
+        $mirrorRaw = Get-JsonValue $releaseConfig 'mirror_prefixes'
+        if ($null -ne $mirrorRaw) { $mirrorPrefixes = @($mirrorRaw | ForEach-Object { [string]$_ }) }
+        if (-not [string]::IsNullOrWhiteSpace($env:SSB_UPDATE_MIRRORS)) { $mirrorPrefixes = @($env:SSB_UPDATE_MIRRORS -split '[,\s]+' | Where-Object { $_ }) }
+
+        $downloadScript = Join-Path $script:Root 'scripts\download-update.mjs'
+        if (Test-Path -LiteralPath $downloadScript) {
+            $dlArgs = @($downloadScript, '--url', $candidate.ZipUrl, '--out', $targetZip)
+            if (-not [string]::IsNullOrWhiteSpace($candidate.Sha256)) { $dlArgs += @('--sha256', $candidate.Sha256) }
+            if ($mirrorPrefixes.Count -gt 0) { $dlArgs += @('--mirrors', ($mirrorPrefixes -join ',')) }
+            $dlNode = Resolve-NodeExe -Preferred $NodePath -Root $script:Root
+            $prevEap = $ErrorActionPreference
+            try { $ErrorActionPreference = 'Continue'; $dlOut = & $dlNode @dlArgs 2>&1; $dlExit = $LASTEXITCODE } finally { $ErrorActionPreference = $prevEap }
+            foreach ($line in @($dlOut)) { Write-Log ([string]$line) }
+            if ($dlExit -ne 0) { throw ("下载更新包失败（下载器退出码 {0}）" -f $dlExit) }
+        } else {
+            # 老安装目录没有 download-update.mjs 时退回 Invoke-WebRequest
+            $oldProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try {
+                Invoke-WebRequest -Uri $candidate.ZipUrl -OutFile $targetZip -UseBasicParsing -Headers $candidate.Headers -TimeoutSec 300
+            } finally { $ProgressPreference = $oldProgress }
+        }
         $candidate.ZipPath = $targetZip
         $candidate.Source = 'download'
     }
