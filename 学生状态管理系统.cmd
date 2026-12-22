@@ -14,7 +14,6 @@ if not "%~1"=="" (
   exit /b 1
 )
 
-rem ---------------------------------------------------------------- 顶部信息
 rem 版本号只读一次，菜单重绘时不重复解析（findstr 比起 node/powershell 快）
 set "APP_VER=?"
 if exist "%~dp0version.json" (
@@ -23,33 +22,29 @@ if exist "%~dp0version.json" (
   )
 )
 
-rem 跨网地址：绑定 Tailscale 时写进 logs\tailscale-url.txt，有就显示，省得去翻文件
-set "REMOTE_URL="
-if exist "%~dp0logs\tailscale-url.txt" (
-  for /f "usebackq delims=" %%U in ("%~dp0logs\tailscale-url.txt") do if not defined REMOTE_URL set "REMOTE_URL=%%U"
-)
-rem 文件可能带 BOM，第一个字符不是 h 就切掉
-if defined REMOTE_URL if not "!REMOTE_URL:~0,1!"=="h" set "REMOTE_URL=!REMOTE_URL:~1!"
-
-rem 局域网地址：启动器每次都会把可用入口写进 logs\access-urls.txt（本机/局域网/跨网 各一行）
-rem 注意：findstr 匹配中文在这个 chcp 65001 窗口里不可靠，直接按「：」拆行取第二段
-set "LAN_URL="
-if exist "%~dp0logs\access-urls.txt" (
-  for /f "usebackq tokens=1,2 delims=：" %%A in ("%~dp0logs\access-urls.txt") do (
-    if "%%A"=="局域网" if not defined LAN_URL set "LAN_URL=%%B"
-  )
-)
+rem 跨网地址 / 局域网地址都写在 logs\access-urls.txt 里：启动器每次启动重写，
+rem ASCII 的 key=value（local= / lan= / remote=），菜单直接读，不解析中文、不判 BOM。
+rem 所以「菜单显示的地址」和「启动器给出的地址」永远是同一份。
 
 :menu
 set "SSB_NO_PAUSE=1"
 set "STATUS=未运行"
 for /f "delims=" %%A in ('netstat -ano -p tcp ^| findstr ":3210 " ^| findstr "LISTENING"') do set "STATUS=运行中"
+rem 每次重绘都重读，刚在菜单里启动完服务也能立刻看到地址
+set "URL_local="
+set "URL_lan="
+set "URL_remote="
+if exist "%~dp0logs\access-urls.txt" (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0logs\access-urls.txt") do set "URL_%%A=%%B"
+)
 cls
-echo   ===== 学生状态管理系统 !APP_VER! =====   服务:!STATUS!
-echo   本机    http://127.0.0.1:3210
-if defined LAN_URL echo   局域网  !LAN_URL!     ^<-- 手机连同一 Wi-Fi 用这条
-if defined REMOTE_URL echo   跨网    !REMOTE_URL!     ^<-- 手机开 Tailscale 用这条
-echo.
+echo   ===== 学生状态管理系统 !APP_VER! =====   服务：!STATUS!
+if "!STATUS!"=="运行中" (
+  if defined URL_local echo   本机    !URL_local!
+  if defined URL_lan echo   局域网  !URL_lan!     ^<-- 手机连同一 Wi-Fi
+  if defined URL_remote echo   跨网    !URL_remote!     ^<-- 手机开 Tailscale
+  echo.
+)
 echo   1 启动/打开界面   2 停止服务   3 更多功能   0 退出
 echo.
 choice /c 1230 /n /m "请选择 [1-3,0退出]: "
@@ -66,9 +61,7 @@ echo.
 echo   1 重置登录密码      2 检查更新         3 允许局域网访问
 echo   4 局域网测试        5 绑定 Tailscale   6 打开备份目录   0 返回
 echo.
-echo   自动备份  data\backups\   每天 03:00 整库快照，保留最近 7 份（.db 文件）
-echo   手动导出  网页「设置」-^> 导出 JSON（只含学生/反馈/生成历史，不含 API Key）
-echo   新电脑首次安装不用走这里：关掉窗口，双击项目根目录的 一键部署.cmd
+echo   备份 data\backups\（每天 03:00，留 7 份）  ｜  新电脑首次安装双击根目录 一键部署.cmd
 echo.
 choice /c 1234560 /n /m "请选择 [1-6,0返回]: "
 if errorlevel 7 goto menu
