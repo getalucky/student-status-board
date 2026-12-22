@@ -1301,11 +1301,11 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
-/* 展开后限高内滚；overscroll-behavior 防止滚到外层 */
+/* 展开后限高内滚；到边后继续滚外层（默认 overscroll-behavior: auto 就是链式滚动，
+   别写 contain —— 那会让内层到底/到顶后外层不动，手机和桌面都卡住） */
 .feedback-timeline.is-expanded {
   max-height: 60vh;
   overflow-y: auto;
-  overscroll-behavior: contain;
   padding-right: var(--space-2);
 }
 
@@ -1476,7 +1476,6 @@ onBeforeUnmount(() => {
 .output-body :deep(.collapsible-text.is-expanded .collapsible-text__body) {
   max-height: 70vh;
   overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .output-placeholder {
